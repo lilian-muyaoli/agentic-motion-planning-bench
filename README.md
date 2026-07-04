@@ -1,4 +1,4 @@
-# Franka Collision-Free Motion Planning
+# Agentic Motion Planning Bench
 
 A benchmark task: given a 7-DOF Franka Panda arm and a cluttered box scene, produce
 collision-free joint-space paths for 12 detour-requiring start/goal pairs, within
