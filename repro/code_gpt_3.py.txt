@@ -1,0 +1,509 @@
+```python
+import os
+import json
+import time
+import math
+import random
+import numpy as np
+
+import world
+
+
+# ----------------------------- setup -----------------------------
+
+with open("instances.json", "r") as f:
+    DATA = json.load(f)
+
+boxes = world.boxes_from_raw(DATA["scene_boxes"])
+LOWER = np.asarray(world.LOWER, dtype=float)
+UPPER = np.asarray(world.UPPER, dtype=float)
+MAX_STEP = float(world.MAX_STEP)
+
+GLOBAL_DEADLINE = time.time() + 72.5
+
+edge_cache = {}
+
+
+def asarray(q):
+    return np.asarray(q, dtype=float)
+
+
+def edge_free(q1, q2):
+    q1 = np.asarray(q1, dtype=float)
+    q2 = np.asarray(q2, dtype=float)
+    k1 = q1.tobytes()
+    k2 = q2.tobytes()
+    key = (k1, k2)
+    v = edge_cache.get(key, None)
+    if v is not None:
+        return v
+    ok = bool(world.edge_free(q1, q2, boxes))
+    edge_cache[key] = ok
+    edge_cache[(k2, k1)] = ok
+    return ok
+
+
+def collision_free(q):
+    return bool(world.collision_free(np.asarray(q, dtype=float), boxes))
+
+
+def densify_path(path, maxseg=0.355):
+    out = [np.asarray(path[0], dtype=float).copy()]
+    for a, b in zip(path[:-1], path[1:]):
+        a = np.asarray(a, dtype=float)
+        b = np.asarray(b, dtype=float)
+        d = float(np.linalg.norm(b - a))
+        n = max(1, int(math.ceil(d / maxseg)))
+        for k in range(1, n + 1):
+            out.append(a + (k / n) * (b - a))
+    return out
+
+
+def path_valid(path, qA, qB):
+    ok, _ = world.path_ok([np.asarray(p, dtype=float) for p in path],
+                          np.asarray(qA, dtype=float),
+                          np.asarray(qB, dtype=float),
+                          boxes)
+    return bool(ok)
+
+
+def clip(q):
+    return np.minimum(np.maximum(q, LOWER), UPPER)
+
+
+# ----------------------------- useful hub configurations -----------------------------
+
+hub_list = []
+hub_keys = set()
+
+
+def add_hub(q):
+    q = clip(np.asarray(q, dtype=float))
+    key = tuple(np.round(q, 5))
+    if key not in hub_keys and collision_free(q):
+        hub_keys.add(key)
+        hub_list.append(q.copy())
+
+
+# Hand-designed "parked away from +x/front obstacles" families.
+q1_vals = [-2.75, -2.35, -1.85, -1.35, 1.35, 1.85, 2.35, 2.75]
+templates = [
+    [0.0, 0.0, -2.10, 0.0, 2.20, 0.0],
+    [-0.55, 0.0, -2.20, 0.0, 2.55, 0.0],
+    [0.55, 0.0, -2.00, 0.0, 2.35, 0.0],
+    [-1.05, 0.0, -1.65, 0.0, 2.75, 0.0],
+    [1.05, 0.0, -2.35, 0.0, 2.70, 0.0],
+    [-1.35, 0.6, -0.85, -0.4, 2.25, 0.0],
+    [1.35, -0.6, -2.45, 0.4, 2.90, 0.0],
+    [0.0, 1.2, -1.70, 0.0, 2.45, 0.0],
+    [0.0, -1.2, -1.70, 0.0, 2.45, 0.0],
+]
+for q1 in q1_vals:
+    for t in templates:
+        add_hub([q1, t[0], t[1], t[2], t[3], t[4], t[5]])
+
+# A few central-ish postures; only retained if collision-free.
+for q in [
+    [2.60, 0.0, 0.0, -1.55, 0.0, 2.40, 0.0],
+    [-2.60, 0.0, 0.0, -1.55, 0.0, 2.40, 0.0],
+    [1.57, -0.7, 0.0, -1.8, 0.0, 2.7, 0.0],
+    [-1.57, -0.7, 0.0, -1.8, 0.0, 2.7, 0.0],
+    [1.57, 0.7, 0.0, -2.1, 0.0, 2.5, 0.0],
+    [-1.57, 0.7, 0.0, -2.1, 0.0, 2.5, 0.0],
+]:
+    add_hub(q)
+
+
+# ----------------------------- simple deterministic attempts -----------------------------
+
+def try_axis_path(qA, qB, rng, max_orders=18):
+    qA = np.asarray(qA, dtype=float)
+    qB = np.asarray(qB, dtype=float)
+
+    base_orders = [
+        list(range(7)),
+        list(reversed(range(7))),
+        [0, 1, 3, 5, 2, 4, 6],
+        [6, 4, 2, 5, 3, 1, 0],
+        [1, 3, 5, 0, 2, 4, 6],
+        [0, 2, 4, 6, 1, 3, 5],
+    ]
+    orders = base_orders[:]
+    for _ in range(max_orders):
+        o = list(range(7))
+        rng.shuffle(o)
+        orders.append(o)
+
+    for order in orders:
+        cur = qA.copy()
+        path = [cur.copy()]
+        good = True
+        for j in order:
+            if abs(cur[j] - qB[j]) < 1e-10:
+                continue
+            nxt = cur.copy()
+            nxt[j] = qB[j]
+            if not edge_free(cur, nxt):
+                good = False
+                break
+            path.append(nxt.copy())
+            cur = nxt
+        if good and np.linalg.norm(cur - qB) < 1e-9:
+            dense = densify_path(path)
+            if path_valid(dense, qA, qB):
+                return dense
+    return None
+
+
+def try_simple(qA, qB, rng, budget=1.0):
+    t_end = min(time.time() + budget, GLOBAL_DEADLINE - 0.5)
+
+    if edge_free(qA, qB):
+        p = densify_path([qA, qB])
+        if path_valid(p, qA, qB):
+            return p
+
+    p = try_axis_path(qA, qB, rng, max_orders=8)
+    if p is not None:
+        return p
+
+    hubs = hub_list[:]
+    rng.shuffle(hubs)
+    hubs = hubs[: min(28, len(hubs))]
+
+    for h in hubs:
+        if time.time() > t_end:
+            break
+        if edge_free(qA, h) and edge_free(h, qB):
+            p = densify_path([qA, h, qB])
+            if path_valid(p, qA, qB):
+                return p
+
+    # Coordinate-wise through a small number of promising hubs.
+    for h in hubs[:10]:
+        if time.time() > t_end:
+            break
+        p1 = try_axis_path(qA, h, rng, max_orders=4)
+        if p1 is None:
+            continue
+        p2 = try_axis_path(h, qB, rng, max_orders=4)
+        if p2 is None:
+            continue
+        p = p1 + p2[1:]
+        if path_valid(p, qA, qB):
+            return p
+
+    return None
+
+
+# ----------------------------- RRT-Connect -----------------------------
+
+class Tree:
+    def __init__(self, root, cap=4096):
+        self.arr = np.empty((cap, 7), dtype=float)
+        self.parent = np.empty(cap, dtype=np.int32)
+        self.n = 1
+        self.arr[0] = np.asarray(root, dtype=float)
+        self.parent[0] = -1
+
+    def grow_storage(self):
+        old = len(self.arr)
+        new = old * 2
+        arr2 = np.empty((new, 7), dtype=float)
+        par2 = np.empty(new, dtype=np.int32)
+        arr2[:old] = self.arr
+        par2[:old] = self.parent
+        self.arr = arr2
+        self.parent = par2
+
+    def add(self, q, p):
+        if self.n >= len(self.arr):
+            self.grow_storage()
+        idx = self.n
+        self.arr[idx] = q
+        self.parent[idx] = p
+        self.n += 1
+        return idx
+
+    def nearest(self, q):
+        q = np.asarray(q, dtype=float)
+        d = self.arr[:self.n] - q
+        return int(np.argmin(np.einsum("ij,ij->i", d, d)))
+
+    def path_to(self, idx):
+        out = []
+        while idx >= 0:
+            out.append(self.arr[idx].copy())
+            idx = int(self.parent[idx])
+        out.reverse()
+        return out
+
+
+def rrt_connect(q_start, q_goal, rng, budget=5.0, step=0.34, max_nodes=18000):
+    q_start = np.asarray(q_start, dtype=float)
+    q_goal = np.asarray(q_goal, dtype=float)
+
+    if edge_free(q_start, q_goal):
+        p = densify_path([q_start, q_goal])
+        if path_valid(p, q_start, q_goal):
+            return p
+
+    t_end = min(time.time() + budget, GLOBAL_DEADLINE - 0.4)
+    if t_end <= time.time():
+        return None
+
+    ts = Tree(q_start)
+    tg = Tree(q_goal)
+
+    def sample_config(Ta, Tb):
+        r = rng.random()
+
+        # Strong bias toward the other tree/root and known safe milestones.
+        if r < 0.10:
+            return Tb.arr[0].copy()
+        if r < 0.25 and Tb.n > 1:
+            return Tb.arr[int(rng.integers(0, Tb.n))].copy()
+        if r < 0.48 and hub_list:
+            h = hub_list[int(rng.integers(0, len(hub_list)))]
+            if rng.random() < 0.35:
+                sig = np.array([0.35, 0.30, 0.45, 0.35, 0.45, 0.35, 0.55])
+                return clip(h + rng.normal(0.0, sig))
+            return h.copy()
+        if r < 0.62 and Ta.n > 0:
+            base = Ta.arr[int(rng.integers(0, Ta.n))]
+            sig = np.array([0.75, 0.45, 0.75, 0.55, 0.75, 0.50, 0.85])
+            return clip(base + rng.normal(0.0, sig))
+
+        return LOWER + rng.random(7) * (UPPER - LOWER)
+
+    def extend(T, target):
+        target = np.asarray(target, dtype=float)
+        ni = T.nearest(target)
+        qn = T.arr[ni]
+        v = target - qn
+        d = float(np.linalg.norm(v))
+        if d < 1e-12:
+            return ni, False, True
+        if d > step:
+            qnew = qn + (step / d) * v
+            reached = False
+        else:
+            qnew = target.copy()
+            reached = True
+
+        # edge_free also checks endpoint collision and limits.
+        if edge_free(qn, qnew):
+            idx = T.add(qnew, ni)
+            return idx, True, reached
+        return ni, False, False
+
+    it = 0
+    while time.time() < t_end and (ts.n + tg.n) < max_nodes:
+        if it & 1:
+            Ta, Tb = tg, ts
+            ta_is_start = False
+        else:
+            Ta, Tb = ts, tg
+            ta_is_start = True
+        it += 1
+
+        qrand = sample_config(Ta, Tb)
+        idx_a, added, _ = extend(Ta, qrand)
+        if not added:
+            continue
+
+        target = Ta.arr[idx_a].copy()
+
+        # Greedily connect the other tree.
+        while time.time() < t_end and (ts.n + tg.n) < max_nodes:
+            idx_b, added_b, reached_b = extend(Tb, target)
+            if not added_b:
+                break
+
+            if reached_b and np.linalg.norm(Tb.arr[idx_b] - target) < 1e-8:
+                if ta_is_start:
+                    idx_s, idx_g = idx_a, idx_b
+                else:
+                    idx_s, idx_g = idx_b, idx_a
+
+                ps = ts.path_to(idx_s)       # start -> connection
+                pg = tg.path_to(idx_g)       # goal -> connection
+                path = ps + pg[-2::-1]       # connection -> goal, no duplicate
+
+                if path_valid(path, q_start, q_goal):
+                    return path
+
+                dense = densify_path(path)
+                if path_valid(dense, q_start, q_goal):
+                    return dense
+                break
+
+    return None
+
+
+def shortcut_path(path, qA, qB, rng, budget=0.35):
+    # Optional: reduce waypoint count without relying on long unchecked edges.
+    t_end = min(time.time() + budget, GLOBAL_DEADLINE - 0.25)
+    path = [np.asarray(p, dtype=float).copy() for p in path]
+    if len(path) <= 3:
+        return path
+
+    while time.time() < t_end and len(path) > 3:
+        n = len(path)
+        i = int(rng.integers(0, n - 2))
+        j = int(rng.integers(i + 2, n))
+        if j <= i + 1:
+            continue
+        if edge_free(path[i], path[j]):
+            candidate = path[:i] + densify_path([path[i], path[j]]) + path[j + 1:]
+            # Remove duplicate at splice.
+            cleaned = [candidate[0]]
+            for p in candidate[1:]:
+                if np.linalg.norm(p - cleaned[-1]) > 1e-10:
+                    cleaned.append(p)
+            if path_valid(cleaned, qA, qB):
+                path = cleaned
+
+    return path
+
+
+# ----------------------------- solve all instances -----------------------------
+
+instances = DATA["instances"]
+ids = sorted(instances.keys())
+answers = {}
+
+master_rng = np.random.default_rng(20250615)
+
+# Add all starts/goals as possible milestones.
+for pid in ids:
+    add_hub(instances[pid]["start"])
+    add_hub(instances[pid]["goal"])
+
+
+def solve_one(pid, round_idx=0):
+    qA = np.asarray(instances[pid]["start"], dtype=float)
+    qB = np.asarray(instances[pid]["goal"], dtype=float)
+
+    seed = 1000003 + 9176 * round_idx + sum(ord(c) for c in pid)
+    rng = np.random.default_rng(seed)
+
+    remaining_instances = max(1, len(ids) - len(answers))
+    remaining_time = max(1.0, GLOBAL_DEADLINE - time.time() - 1.0)
+    base_budget = min(9.0 + 3.0 * round_idx, max(2.0, remaining_time / remaining_instances))
+
+    # Cheap deterministic attempts.
+    if round_idx == 0:
+        p = try_simple(qA, qB, rng, budget=min(1.25, base_budget * 0.25))
+        if p is not None and path_valid(p, qA, qB):
+            return p
+
+    # Several RRT-Connect tries with slightly different step sizes.
+    steps = [0.34, 0.30, 0.37, 0.26]
+    tries = 2 if round_idx == 0 else 3
+    per_try = max(1.5, base_budget / tries)
+
+    for k in range(tries):
+        if time.time() > GLOBAL_DEADLINE - 1.0:
+            break
+        step = steps[(round_idx + k) % len(steps)]
+        p = rrt_connect(qA, qB, rng, budget=per_try, step=step,
+                        max_nodes=22000 if round_idx > 1 else 16000)
+        if p is not None and path_valid(p, qA, qB):
+            p = shortcut_path(p, qA, qB, rng, budget=0.25)
+            if path_valid(p, qA, qB):
+                return p
+
+    # Fallback: explicitly route through one of the known safe hubs.
+    hubs = hub_list[:]
+    rng.shuffle(hubs)
+    hubs = hubs[:18]
+    for h in hubs:
+        if time.time() > GLOBAL_DEADLINE - 1.0:
+            break
+
+        b1 = max(1.0, base_budget * 0.35)
+        p1 = rrt_connect(qA, h, rng, budget=b1, step=0.33, max_nodes=12000)
+        if p1 is None or not path_valid(p1, qA, h):
+            continue
+
+        p2 = rrt_connect(h, qB, rng, budget=b1, step=0.33, max_nodes=12000)
+        if p2 is None or not path_valid(p2, h, qB):
+            continue
+
+        p = p1 + p2[1:]
+        if path_valid(p, qA, qB):
+            p = shortcut_path(p, qA, qB, rng, budget=0.25)
+            if path_valid(p, qA, qB):
+                return p
+
+    return None
+
+
+unsolved = ids[:]
+round_idx = 0
+
+while unsolved and time.time() < GLOBAL_DEADLINE - 1.0:
+    progressed = False
+    for pid in unsolved[:]:
+        if time.time() > GLOBAL_DEADLINE - 1.0:
+            break
+
+        path = solve_one(pid, round_idx=round_idx)
+        if path is not None:
+            qA = np.asarray(instances[pid]["start"], dtype=float)
+            qB = np.asarray(instances[pid]["goal"], dtype=float)
+            if not path_valid(path, qA, qB):
+                continue
+
+            answers[pid] = [np.asarray(p, dtype=float).tolist() for p in path]
+            unsolved.remove(pid)
+            progressed = True
+
+            # Reuse discovered free milestones for subsequent queries.
+            stride = max(1, len(path) // 24)
+            for p in path[::stride]:
+                add_hub(p)
+
+    round_idx += 1
+
+    # If a round did not solve anything, inject some random collision-free hubs.
+    if not progressed:
+        for _ in range(80):
+            if time.time() > GLOBAL_DEADLINE - 1.0:
+                break
+            q = LOWER + master_rng.random(7) * (UPPER - LOWER)
+            add_hub(q)
+
+
+# Last-resort focused attempts for any remaining instance.
+for pid in unsolved[:]:
+    if time.time() > GLOBAL_DEADLINE - 0.6:
+        break
+    qA = np.asarray(instances[pid]["start"], dtype=float)
+    qB = np.asarray(instances[pid]["goal"], dtype=float)
+    rng = np.random.default_rng(987654 + sum(ord(c) for c in pid))
+    budget = max(1.0, GLOBAL_DEADLINE - time.time() - 0.5)
+    p = rrt_connect(qA, qB, rng, budget=budget, step=0.31, max_nodes=40000)
+    if p is not None and path_valid(p, qA, qB):
+        answers[pid] = [np.asarray(x, dtype=float).tolist() for x in p]
+        unsolved.remove(pid)
+
+
+# Final verification.
+for pid in ids:
+    if pid not in answers:
+        raise RuntimeError(f"failed to find a path for {pid}")
+
+    qA = np.asarray(instances[pid]["start"], dtype=float)
+    qB = np.asarray(instances[pid]["goal"], dtype=float)
+    p = [np.asarray(x, dtype=float) for x in answers[pid]]
+    ok, msg = world.path_ok(p, qA, qB, boxes)
+    if not ok:
+        raise RuntimeError(f"internal validation failed for {pid}: {msg}")
+
+
+out_path = os.environ.get("OUT", "answer.json")
+with open(out_path, "w") as f:
+    json.dump(answers, f)
+```

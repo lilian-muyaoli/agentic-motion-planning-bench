@@ -1,0 +1,143 @@
+```python
+import os, json, numpy as np
+import world
+
+np.random.seed(0)
+
+def plan_rrt(start, goal, boxes, max_time=5.0):
+    import time
+    t0 = time.time()
+    LOWER, UPPER = world.LOWER, world.UPPER
+    MAX_STEP = world.MAX_STEP
+
+    def steer(qf, qt, step):
+        d = np.linalg.norm(qt - qf)
+        if d <= step:
+            return qt
+        return qf + (qt - qf) * (step / d)
+
+    # Two trees: from start and from goal
+    treeA = [start]
+    parentA = [-1]
+    treeB = [goal]
+    parentB = [-1]
+
+    step = MAX_STEP * 0.8
+
+    def nearest(tree, q):
+        d = [np.linalg.norm(t - q) for t in tree]
+        return int(np.argmin(d))
+
+    def extend(tree, parent, q):
+        idx = nearest(tree, q)
+        qnew = steer(tree[idx], q, step)
+        if world.collision_free(qnew, boxes) and world.edge_free(tree[idx], qnew, boxes):
+            tree.append(qnew)
+            parent.append(idx)
+            return len(tree) - 1, qnew
+        return None, None
+
+    def connect(tree, parent, q):
+        # repeatedly extend toward q
+        last = None
+        while True:
+            idx = nearest(tree, q)
+            qnew = steer(tree[idx], q, step)
+            if np.linalg.norm(qnew - tree[idx]) < 1e-9:
+                return last
+            if world.collision_free(qnew, boxes) and world.edge_free(tree[idx], qnew, boxes):
+                tree.append(qnew)
+                parent.append(idx)
+                last = len(tree) - 1
+                if np.linalg.norm(qnew - q) < 1e-6:
+                    return last
+            else:
+                return None
+
+    def build_path(tree, parent, idx):
+        path = []
+        while idx != -1:
+            path.append(tree[idx])
+            idx = parent[idx]
+        return path[::-1]
+
+    while time.time() - t0 < max_time:
+        qrand = LOWER + np.random.rand(7) * (UPPER - LOWER)
+        # extend A
+        idxA, qnew = extend(treeA, parentA, qrand)
+        if qnew is not None:
+            # connect B to qnew
+            idxB = connect(treeB, parentB, qnew)
+            if idxB is not None and np.linalg.norm(treeB[idxB] - qnew) < 1e-6:
+                pathA = build_path(treeA, parentA, idxA)
+                pathB = build_path(treeB, parentB, idxB)
+                full = pathA + pathB[::-1][1:]
+                return full
+        # swap trees
+        treeA, treeB = treeB, treeA
+        parentA, parentB = parentB, parentA
+
+    return None
+
+def shortcut(path, boxes, iters=200):
+    path = [np.array(p) for p in path]
+    MAX_STEP = world.MAX_STEP
+    for _ in range(iters):
+        if len(path) <= 2:
+            break
+        i = np.random.randint(0, len(path) - 1)
+        j = np.random.randint(i + 1, len(path))
+        if j - i <= 1:
+            continue
+        if np.linalg.norm(path[j] - path[i]) <= MAX_STEP and world.edge_free(path[i], path[j], boxes):
+            path = path[:i+1] + path[j:]
+    return path
+
+def ensure_steps(path):
+    # subdivide segments so step <= MAX_STEP
+    MAX_STEP = world.MAX_STEP
+    out = [path[0]]
+    for k in range(1, len(path)):
+        a = out[-1]
+        b = path[k]
+        d = np.linalg.norm(b - a)
+        if d > MAX_STEP:
+            n = int(np.ceil(d / (MAX_STEP * 0.95)))
+            for t in np.linspace(0, 1, n + 1)[1:]:
+                out.append(a + t * (b - a))
+        else:
+            out.append(b)
+    return out
+
+def main():
+    with open("instances.json") as f:
+        data = json.load(f)
+    boxes = world.boxes_from_raw(data["scene_boxes"])
+    out = {}
+    for pid, inst in data["instances"].items():
+        start = np.array(inst["start"])
+        goal = np.array(inst["goal"])
+        best = None
+        for attempt in range(6):
+            np.random.seed(attempt * 100 + 7)
+            path = plan_rrt(start, goal, boxes, max_time=5.0)
+            if path is not None:
+                path[0] = start
+                path[-1] = goal
+                path = shortcut(path, boxes, iters=150)
+                path = ensure_steps(path)
+                ok, msg = world.path_ok(path, start, goal, boxes)
+                if ok:
+                    best = path
+                    break
+        if best is None:
+            # fallback straight line (may fail, but output something)
+            best = [start, goal]
+        out[pid] = [list(map(float, w)) for w in best]
+        print(pid, "len", len(best))
+    with open(os.environ["OUT"], "w") as f:
+        json.dump(out, f)
+
+if __name__ == "__main__":
+    main()
+```

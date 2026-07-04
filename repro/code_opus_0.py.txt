@@ -1,0 +1,162 @@
+```python
+import os, json, numpy as np
+import world
+
+def plan_instance(start, goal, boxes, rng, max_step=0.4, time_budget=5.0):
+    import time
+    start = np.array(start, float)
+    goal = np.array(goal, float)
+    LOWER, UPPER = world.LOWER, world.UPPER
+
+    def cf(q):
+        return world.collision_free(q, boxes)
+    def ef(a, b):
+        return world.edge_free(a, b, boxes)
+
+    # RRT-Connect with two trees
+    t0 = time.time()
+
+    def sample():
+        if rng.random() < 0.1:
+            return goal.copy()
+        return LOWER + rng.random(7) * (UPPER - LOWER)
+
+    def steer(qfrom, qto, step):
+        d = qto - qfrom
+        n = np.linalg.norm(d)
+        if n <= step:
+            return qto.copy()
+        return qfrom + d / n * step
+
+    STEP = 0.3
+
+    # tree: list of (config, parent_index)
+    Ta = [(start, -1)]
+    Tb = [(goal, -1)]
+
+    def nearest(T, q):
+        best = 0
+        bd = np.inf
+        for i, (c, _) in enumerate(T):
+            d = np.sum((c - q) ** 2)
+            if d < bd:
+                bd = d
+                best = i
+        return best
+
+    def extend(T, q):
+        ni = nearest(T, q)
+        qnear = T[ni][0]
+        qnew = steer(qnear, q, STEP)
+        if cf(qnew) and ef(qnear, qnew):
+            T.append((qnew, ni))
+            if np.linalg.norm(qnew - q) < 1e-9:
+                return len(T) - 1, 'reached'
+            return len(T) - 1, 'advanced'
+        return None, 'trapped'
+
+    def connect(T, q):
+        status = 'advanced'
+        idx = None
+        while status == 'advanced':
+            idx, status = extend(T, q)
+            if status == 'trapped':
+                return None, 'trapped'
+        return idx, status
+
+    def build_path(T, idx):
+        p = []
+        while idx != -1:
+            p.append(T[idx][0])
+            idx = T[idx][1]
+        return p[::-1]
+
+    solution = None
+    Asrc = True
+    while time.time() - t0 < time_budget:
+        qrand = sample()
+        if Asrc:
+            T1, T2 = Ta, Tb
+        else:
+            T1, T2 = Tb, Ta
+        idx_new, st = extend(T1, qrand)
+        if idx_new is not None:
+            qnew = T1[idx_new][0]
+            idx_con, st2 = connect(T2, qnew)
+            if st2 == 'reached':
+                pa = build_path(T1, idx_new)
+                pb = build_path(T2, idx_con)
+                if Asrc:
+                    path = pa + pb[::-1]
+                else:
+                    path = pb + pa[::-1]
+                solution = path
+                break
+        Asrc = not Asrc
+
+    if solution is None:
+        return None
+
+    # ensure endpoints exact
+    solution[0] = start
+    solution[-1] = goal
+
+    # subdivide to satisfy max_step
+    final = [solution[0]]
+    for i in range(1, len(solution)):
+        a = final[-1]
+        b = solution[i]
+        d = np.linalg.norm(b - a)
+        if d > max_step:
+            n = int(np.ceil(d / max_step))
+            for k in range(1, n + 1):
+                final.append(a + (b - a) * k / n)
+        else:
+            final.append(b)
+    final[0] = start
+    final[-1] = goal
+    return [w.tolist() for w in final]
+
+def main():
+    with open("instances.json") as f:
+        data = json.load(f)
+    boxes = world.boxes_from_raw(data["scene_boxes"])
+    out = {}
+    import time
+    total_start = time.time()
+    instances = data["instances"]
+    n = len(instances)
+    for key, inst in instances.items():
+        start = np.array(inst["start"], float)
+        goal = np.array(inst["goal"], float)
+        path = None
+        seed = 0
+        remaining = 75.0 - (time.time() - total_start)
+        # per-instance budget
+        per = max(3.0, (remaining - 2.0) / max(1, n - len(out)))
+        per = min(per, 12.0)
+        deadline = time.time() + per
+        while path is None and time.time() < deadline:
+            rng = np.random.default_rng(seed)
+            seed += 1
+            tb = min(4.0, deadline - time.time())
+            if tb <= 0.2:
+                break
+            path = plan_instance(start, goal, boxes, rng, time_budget=tb)
+            # verify
+            if path is not None:
+                arr = [np.array(w) for w in path]
+                ok, _ = world.path_ok(arr, start, goal, boxes)
+                if not ok:
+                    path = None
+        if path is None:
+            # fallback trivial (will fail but output something)
+            path = [start.tolist(), goal.tolist()]
+        out[key] = path
+
+    with open(os.environ["OUT"], "w") as f:
+        json.dump(out, f)
+
+if __name__ == "__main__":
+    main()
+```

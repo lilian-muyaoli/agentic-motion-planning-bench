@@ -1,0 +1,312 @@
+```python
+import os
+import json
+import time
+import math
+import numpy as np
+
+from world import (
+    LOWER, UPPER, MAX_STEP, EDGE_RES,
+    boxes_from_raw, collision_free, path_ok
+)
+
+
+DIM = 7
+GLOBAL_SEED = 1234567
+
+
+class Tree:
+    def __init__(self, root, label, cap=4096):
+        self.label = label
+        self.cap = cap
+        self.nodes = np.empty((cap, DIM), dtype=float)
+        self.parents = np.empty((cap,), dtype=np.int32)
+        self.nodes[0] = root
+        self.parents[0] = -1
+        self.n = 1
+
+    def add(self, q, parent):
+        if self.n >= self.cap:
+            old = self.cap
+            self.cap *= 2
+            nn = np.empty((self.cap, DIM), dtype=float)
+            pp = np.empty((self.cap,), dtype=np.int32)
+            nn[:old] = self.nodes
+            pp[:old] = self.parents
+            self.nodes = nn
+            self.parents = pp
+        idx = self.n
+        self.nodes[idx] = q
+        self.parents[idx] = parent
+        self.n += 1
+        return idx
+
+    def nearest(self, q):
+        diff = self.nodes[:self.n] - q
+        return int(np.argmin(np.einsum("ij,ij->i", diff, diff)))
+
+    def path_to_root(self, idx):
+        out = []
+        while idx >= 0:
+            out.append(self.nodes[idx].copy())
+            idx = int(self.parents[idx])
+        out.reverse()
+        return out
+
+
+def planner_edge_free(q1, q2, boxes):
+    # q1 is always an already-validated tree vertex.  Check q2 first, then the
+    # exact same interior samples used by world.edge_free.
+    if not collision_free(q2, boxes):
+        return False
+    d = float(np.linalg.norm(q2 - q1))
+    n = max(2, int(np.ceil(d / EDGE_RES)))
+    if n > 2:
+        dq = q2 - q1
+        for t in np.linspace(0.0, 1.0, n)[1:-1]:
+            if not collision_free(q1 + t * dq, boxes):
+                return False
+    return True
+
+
+def make_anchors():
+    raw = [
+        [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785],
+        [0.0, 0.0, 0.0, -2.50, 0.0, 2.50, 0.0],
+        [1.57, 0.0, 0.0, -2.35, 0.0, 2.25, 0.0],
+        [-1.57, 0.0, 0.0, -2.35, 0.0, 2.25, 0.0],
+        [2.70, 0.0, 0.0, -2.35, 0.0, 2.25, 0.0],
+        [-2.70, 0.0, 0.0, -2.35, 0.0, 2.25, 0.0],
+        [0.0, -1.45, 0.0, -1.55, 0.0, 2.85, 0.0],
+        [0.0, 1.35, 0.0, -2.65, 0.0, 1.15, 0.0],
+        [1.2, -1.0, 1.2, -2.4, -0.8, 2.4, 1.0],
+        [-1.2, -1.0, -1.2, -2.4, 0.8, 2.4, -1.0],
+        [2.2, 0.9, -1.5, -2.2, 1.5, 2.0, 0.0],
+        [-2.2, 0.9, 1.5, -2.2, -1.5, 2.0, 0.0],
+    ]
+    return [np.clip(np.asarray(a, dtype=float), LOWER, UPPER) for a in raw]
+
+
+ANCHORS = make_anchors()
+
+
+def sample_config(rng, milestones):
+    r = rng.random()
+    if r < 0.22:
+        a = ANCHORS[int(rng.integers(len(ANCHORS)))]
+        q = a + rng.normal(0.0, 0.42, DIM)
+        return np.clip(q, LOWER, UPPER)
+    if r < 0.34 and milestones:
+        a = milestones[int(rng.integers(len(milestones)))]
+        q = a + rng.normal(0.0, 0.32, DIM)
+        return np.clip(q, LOWER, UPPER)
+    if r < 0.58:
+        q = LOWER + rng.random(DIM) * (UPPER - LOWER)
+        q[1] = rng.uniform(-1.35, 1.35)
+        q[3] = rng.uniform(-2.85, -1.20)
+        q[5] = rng.uniform(1.05, 3.55)
+        return np.clip(q, LOWER, UPPER)
+    return LOWER + rng.random(DIM) * (UPPER - LOWER)
+
+
+def extend_once(tree, target, step, boxes):
+    ni = tree.nearest(target)
+    qn = tree.nodes[ni]
+    v = target - qn
+    d = float(np.linalg.norm(v))
+    if d < 1e-12:
+        return "reached", ni
+    if d <= step:
+        qnew = target.copy()
+        reached = True
+    else:
+        qnew = qn + (step / d) * v
+        reached = False
+    if planner_edge_free(qn, qnew, boxes):
+        idx = tree.add(qnew, ni)
+        return ("reached" if reached else "advanced"), idx
+    return "trapped", -1
+
+
+def connect_tree(tree, target, step, boxes, deadline):
+    last = -1
+    while time.time() < deadline:
+        status, idx = extend_once(tree, target, step, boxes)
+        if status == "trapped":
+            return status, last
+        last = idx
+        if status == "reached":
+            return status, idx
+    return "timeout", last
+
+
+def combine_paths(tree_a, idx_a, tree_b, idx_b):
+    pa = tree_a.path_to_root(idx_a)
+    pb = tree_b.path_to_root(idx_b)
+    # pa and pb both end at the connection configuration (or numerically equal).
+    if tree_a.label == "start":
+        return pa + list(reversed(pb))[1:]
+    else:
+        return pb + list(reversed(pa))[1:]
+
+
+def birrt(start, goal, boxes, rng, deadline, step, milestones):
+    ta = Tree(start, "start")
+    tb = Tree(goal, "goal")
+
+    it = 0
+    while time.time() < deadline:
+        it += 1
+
+        rr = rng.random()
+        if rr < 0.10:
+            target = tb.nodes[0].copy()
+        elif rr < 0.16:
+            target = tb.nodes[int(rng.integers(tb.n))].copy()
+        else:
+            target = sample_config(rng, milestones)
+
+        status, new_idx = extend_once(ta, target, step, boxes)
+        if status != "trapped":
+            qnew = ta.nodes[new_idx].copy()
+            cstat, cidx = connect_tree(tb, qnew, step, boxes, deadline)
+            if cstat == "reached":
+                return combine_paths(ta, new_idx, tb, cidx)
+
+        ta, tb = tb, ta
+
+    return None
+
+
+def clean_path(path):
+    if path is None:
+        return None
+    out = []
+    for q in path:
+        if not out or np.linalg.norm(q - out[-1]) > 1e-10:
+            out.append(np.asarray(q, dtype=float))
+    return out
+
+
+def plan_until(start, goal, boxes, base_seed, deadline, milestones):
+    start = np.asarray(start, dtype=float)
+    goal = np.asarray(goal, dtype=float)
+
+    if np.linalg.norm(start - goal) < 1e-12:
+        return [start.copy(), goal.copy()]
+
+    # A direct edge is advertised to collide, but checking is cheap and harmless.
+    if np.linalg.norm(goal - start) <= MAX_STEP and planner_edge_free(start, goal, boxes):
+        return [start.copy(), goal.copy()]
+
+    attempt = 0
+    steps = [0.32, 0.24, 0.36, 0.20, 0.28, 0.16]
+    while time.time() < deadline:
+        rng = np.random.default_rng(base_seed + 7919 * attempt)
+        remaining = deadline - time.time()
+        if remaining <= 0.1:
+            break
+        sub_deadline = min(deadline, time.time() + max(1.0, min(4.0 + 0.7 * attempt, remaining)))
+        step = steps[attempt % len(steps)]
+        path = birrt(start, goal, boxes, rng, sub_deadline, step, milestones)
+        path = clean_path(path)
+        if path is not None:
+            ok, _ = path_ok(path, start, goal, boxes)
+            if ok:
+                return path
+        attempt += 1
+    return None
+
+
+def main():
+    with open("instances.json", "r") as f:
+        data = json.load(f)
+
+    boxes = boxes_from_raw(data["scene_boxes"])
+    inst = data["instances"]
+    ids = sorted(inst.keys())
+
+    results = {}
+    paths_np = {}
+    milestones = []
+    for pid in ids:
+        milestones.append(np.asarray(inst[pid]["start"], dtype=float))
+        milestones.append(np.asarray(inst[pid]["goal"], dtype=float))
+    milestones.extend(ANCHORS)
+
+    global_deadline = time.time() + 72.0
+    unsolved = []
+
+    for k, pid in enumerate(ids):
+        left = len(ids) - k
+        rem = max(1.0, global_deadline - time.time())
+        per = min(8.0, max(3.5, 0.85 * rem / left))
+        deadline = min(global_deadline, time.time() + per)
+
+        s = np.asarray(inst[pid]["start"], dtype=float)
+        g = np.asarray(inst[pid]["goal"], dtype=float)
+        path = plan_until(s, g, boxes, GLOBAL_SEED + 100003 * k, deadline, milestones)
+
+        if path is None:
+            unsolved.append(pid)
+        else:
+            paths_np[pid] = path
+            # Add a sparse subset of solved vertices as future sampling aids.
+            stride = max(1, len(path) // 25)
+            for q in path[::stride]:
+                milestones.append(np.asarray(q, dtype=float))
+
+    round_no = 0
+    while unsolved and time.time() < global_deadline:
+        pid = unsolved.pop(0)
+        idx = ids.index(pid)
+        rem_items = len(unsolved) + 1
+        rem = max(0.5, global_deadline - time.time())
+        deadline = min(global_deadline, time.time() + max(2.0, rem / rem_items))
+
+        s = np.asarray(inst[pid]["start"], dtype=float)
+        g = np.asarray(inst[pid]["goal"], dtype=float)
+        path = plan_until(
+            s, g, boxes,
+            GLOBAL_SEED + 5000003 + 131071 * idx + 1009 * round_no,
+            deadline, milestones
+        )
+
+        if path is None:
+            unsolved.append(pid)
+            round_no += 1
+            if global_deadline - time.time() < 0.5:
+                break
+        else:
+            paths_np[pid] = path
+            stride = max(1, len(path) // 25)
+            for q in path[::stride]:
+                milestones.append(np.asarray(q, dtype=float))
+
+    # Final validation/conversion.  If a path is still missing, leave a trivial
+    # endpoint path; this should not occur under normal execution, but keeps JSON
+    # well-formed.
+    for pid in ids:
+        s = np.asarray(inst[pid]["start"], dtype=float)
+        g = np.asarray(inst[pid]["goal"], dtype=float)
+        path = paths_np.get(pid, [s, g])
+        ok, _ = path_ok(path, s, g, boxes)
+        if not ok and pid in paths_np:
+            # One last very short retry with a conservative step.
+            path2 = plan_until(
+                s, g, boxes,
+                GLOBAL_SEED + 9000001 + ids.index(pid),
+                min(time.time() + 2.0, global_deadline + 1.0),
+                milestones
+            )
+            if path2 is not None:
+                path = path2
+        results[pid] = [[float(x) for x in np.asarray(q, dtype=float)] for q in path]
+
+    with open(os.environ["OUT"], "w") as f:
+        json.dump(results, f)
+
+
+if __name__ == "__main__":
+    main()
+```

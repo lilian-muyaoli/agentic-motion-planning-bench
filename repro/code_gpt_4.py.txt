@@ -1,0 +1,434 @@
+```python
+import os
+import json
+import time
+import heapq
+import numpy as np
+
+import world
+
+
+def as_np(x):
+    return np.asarray(x, dtype=float)
+
+
+def dedup_path(path, eps=1e-10):
+    out = []
+    for q in path:
+        q = as_np(q)
+        if not out or np.linalg.norm(q - out[-1]) > eps:
+            out.append(q)
+    return out
+
+
+def densify(path, max_step=None):
+    if max_step is None:
+        max_step = min(0.38, world.MAX_STEP * 0.95)
+    path = dedup_path(path)
+    out = [path[0]]
+    for a, b in zip(path[:-1], path[1:]):
+        d = float(np.linalg.norm(b - a))
+        n = max(1, int(np.ceil(d / max_step)))
+        for k in range(1, n + 1):
+            out.append(a + (k / n) * (b - a))
+    return out
+
+
+class Tree:
+    def __init__(self, root, max_nodes=30000):
+        self.qs = np.empty((max_nodes, 7), dtype=float)
+        self.parents = np.full(max_nodes, -1, dtype=np.int32)
+        self.qs[0] = root
+        self.n = 1
+        self.max_nodes = max_nodes
+
+    def add(self, q, parent):
+        if self.n >= self.max_nodes:
+            return -1
+        i = self.n
+        self.qs[i] = q
+        self.parents[i] = parent
+        self.n += 1
+        return i
+
+    def nearest(self, q):
+        arr = self.qs[:self.n]
+        diff = arr - q
+        # Slightly de-emphasize the last wrist joint for neighbor selection.
+        diff[:, 6] *= 0.65
+        return int(np.argmin(np.einsum("ij,ij->i", diff, diff)))
+
+    def trace(self, idx):
+        out = []
+        while idx >= 0:
+            out.append(self.qs[idx].copy())
+            idx = int(self.parents[idx])
+        out.reverse()
+        return out
+
+
+def make_anchor_points(boxes, rng, n_random=180):
+    anchors = []
+    fixed = [
+        [0.0, -0.7, 0.0, -2.2, 0.0, 2.2, 0.0],
+        [0.0, 0.7, 0.0, -2.2, 0.0, 2.2, 0.0],
+        [2.4, 0.0, 0.0, -1.7, 0.0, 2.2, 0.0],
+        [-2.4, 0.0, 0.0, -1.7, 0.0, 2.2, 0.0],
+        [2.6, 1.0, 0.0, -2.3, 0.0, 2.8, 0.0],
+        [-2.6, 1.0, 0.0, -2.3, 0.0, 2.8, 0.0],
+        [2.6, -1.0, 0.0, -2.3, 0.0, 2.8, 0.0],
+        [-2.6, -1.0, 0.0, -2.3, 0.0, 2.8, 0.0],
+        [1.57, 0.0, 1.57, -2.0, 0.0, 2.4, 0.0],
+        [-1.57, 0.0, -1.57, -2.0, 0.0, 2.4, 0.0],
+        [2.8, 1.4, -1.2, -2.6, 1.0, 3.0, -1.0],
+        [-2.8, 1.4, 1.2, -2.6, -1.0, 3.0, 1.0],
+    ]
+    for q in fixed:
+        q = np.clip(np.asarray(q, dtype=float), world.LOWER, world.UPPER)
+        if world.collision_free(q, boxes):
+            anchors.append(q)
+
+    tries = 0
+    while len(anchors) < n_random and tries < n_random * 40:
+        tries += 1
+        q = world.LOWER + rng.random(7) * (world.UPPER - world.LOWER)
+
+        # Bias some samples toward configurations that tend to keep the arm away
+        # from the obstacle cluster near positive x.
+        if rng.random() < 0.45:
+            q[0] = rng.choice([-1.0, 1.0]) * rng.uniform(1.4, 2.85)
+            q[3] = rng.uniform(-2.8, -1.1)
+            q[5] = rng.uniform(1.2, 3.4)
+
+        if world.collision_free(q, boxes):
+            anchors.append(q)
+
+    return anchors
+
+
+def sample_config(rng, start, goal, anchors, milestones):
+    r = rng.random()
+    if r < 0.10:
+        return goal.copy()
+    if r < 0.16:
+        return start.copy()
+    if r < 0.34 and (anchors or milestones):
+        pool = anchors if (not milestones or rng.random() < 0.70) else milestones
+        q = pool[int(rng.integers(len(pool)))].copy()
+        sig = np.array([0.55, 0.45, 0.75, 0.45, 0.80, 0.45, 0.90])
+        q += rng.normal(0.0, sig)
+        return np.clip(q, world.LOWER, world.UPPER)
+    if r < 0.55:
+        u = rng.random()
+        q = (1.0 - u) * start + u * goal
+        sig = np.array([0.75, 0.50, 0.85, 0.55, 0.90, 0.55, 0.95])
+        q += rng.normal(0.0, sig)
+        return np.clip(q, world.LOWER, world.UPPER)
+
+    q = world.LOWER + rng.random(7) * (world.UPPER - world.LOWER)
+    if r < 0.78:
+        q[0] = rng.choice([-1.0, 1.0]) * rng.uniform(1.2, 2.88)
+        q[3] = rng.uniform(-2.95, -0.9)
+        q[5] = rng.uniform(1.0, 3.65)
+    return q
+
+
+def extend(tree, qtarget, boxes, step):
+    idx = tree.nearest(qtarget)
+    qnear = tree.qs[idx]
+    v = qtarget - qnear
+    d = float(np.linalg.norm(v))
+    if d < 1e-12:
+        return "reached", idx
+
+    if d <= step:
+        qnew = qtarget.copy()
+    else:
+        qnew = qnear + (step / d) * v
+
+    if np.any(qnew < world.LOWER - 1e-9) or np.any(qnew > world.UPPER + 1e-9):
+        return "trapped", idx
+    if not world.collision_free(qnew, boxes):
+        return "trapped", idx
+    if not world.edge_free(qnear, qnew, boxes):
+        return "trapped", idx
+
+    new_idx = tree.add(qnew, idx)
+    if new_idx < 0:
+        return "trapped", idx
+    if np.linalg.norm(qnew - qtarget) < 1e-9:
+        return "reached", new_idx
+    return "advanced", new_idx
+
+
+def connect(tree, qtarget, boxes, step, deadline):
+    last = -1
+    while time.time() < deadline:
+        status, idx = extend(tree, qtarget, boxes, step)
+        if status == "trapped":
+            return status, last if last >= 0 else idx
+        last = idx
+        if status == "reached":
+            return status, idx
+    return "trapped", last
+
+
+def assemble_path(ta, ia, tb, ib, swapped):
+    pa = ta.trace(ia)
+    pb = tb.trace(ib)
+    if not swapped:
+        return dedup_path(pa + pb[-2::-1])
+    else:
+        return dedup_path(pb + pa[-2::-1])
+
+
+def rrt_connect(start, goal, boxes, anchors, milestones, rng, time_limit, step=0.34):
+    deadline = time.time() + time_limit
+
+    if world.edge_free(start, goal, boxes):
+        return [start.copy(), goal.copy()]
+
+    ta = Tree(start)
+    tb = Tree(goal)
+    swapped = False
+    it = 0
+
+    while time.time() < deadline:
+        it += 1
+
+        if rng.random() < 0.18 and tb.n > 0:
+            qrand = tb.qs[int(rng.integers(tb.n))].copy()
+        else:
+            qrand = sample_config(rng, start, goal, anchors, milestones)
+
+        status, ia = extend(ta, qrand, boxes, step)
+        if status != "trapped":
+            qnew = ta.qs[ia].copy()
+            cstatus, ib = connect(tb, qnew, boxes, step, deadline)
+            if cstatus == "reached":
+                return assemble_path(ta, ia, tb, ib, swapped)
+
+        # Alternate growth direction.
+        ta, tb = tb, ta
+        swapped = not swapped
+
+    return None
+
+
+def shortcut_path(path, boxes, rng, deadline, max_trials=140):
+    path = dedup_path(path)
+    if len(path) <= 3:
+        return path
+
+    # A few greedy long shortcuts first.
+    i = 0
+    greedy = [path[0]]
+    while i < len(path) - 1 and time.time() < deadline:
+        best = i + 1
+        # Limit the scan so smoothing cannot consume too much time.
+        for j in range(len(path) - 1, i + 1, -1):
+            if time.time() >= deadline:
+                break
+            if world.edge_free(path[i], path[j], boxes):
+                best = j
+                break
+        greedy.append(path[best])
+        i = best
+    path = dedup_path(greedy)
+
+    trials = 0
+    while trials < max_trials and len(path) > 3 and time.time() < deadline:
+        trials += 1
+        i = int(rng.integers(0, len(path) - 2))
+        j = int(rng.integers(i + 2, len(path)))
+        if world.edge_free(path[i], path[j], boxes):
+            path = path[: i + 1] + path[j:]
+    return dedup_path(path)
+
+
+def lazy_prm_fallback(start, goal, boxes, anchors, milestones, rng, time_limit):
+    deadline = time.time() + time_limit
+    nodes = [start.copy(), goal.copy()]
+    nodes.extend([q.copy() for q in anchors[:220]])
+    if milestones:
+        step = max(1, len(milestones) // 500)
+        nodes.extend([q.copy() for q in milestones[::step]])
+
+    while len(nodes) < 520 and time.time() < deadline - 0.2:
+        q = world.LOWER + rng.random(7) * (world.UPPER - world.LOWER)
+        if rng.random() < 0.45:
+            q[0] = rng.choice([-1.0, 1.0]) * rng.uniform(1.2, 2.88)
+            q[3] = rng.uniform(-2.95, -0.8)
+            q[5] = rng.uniform(1.0, 3.65)
+        if world.collision_free(q, boxes):
+            nodes.append(q)
+
+    nodes = np.asarray(nodes, dtype=float)
+    n = len(nodes)
+    k = min(34, max(2, n - 1))
+    maxdist = 1.65
+
+    # Brute-force kNN is acceptable for this fallback size and avoids requiring
+    # optional spatial-index behavior.
+    neigh = []
+    for i in range(n):
+        d2 = np.sum((nodes - nodes[i]) ** 2, axis=1)
+        order = np.argsort(d2)[1 : k + 1]
+        neigh.append([int(j) for j in order if d2[j] <= maxdist * maxdist])
+
+    pq = [(float(np.linalg.norm(nodes[0] - nodes[1])), 0.0, 0)]
+    dist = np.full(n, np.inf)
+    parent = np.full(n, -1, dtype=np.int32)
+    dist[0] = 0.0
+    edge_cache = {}
+
+    while pq and time.time() < deadline:
+        _, g, i = heapq.heappop(pq)
+        if g != dist[i]:
+            continue
+        if i == 1:
+            idxs = []
+            cur = 1
+            while cur >= 0:
+                idxs.append(cur)
+                cur = int(parent[cur])
+            idxs.reverse()
+            return [nodes[ii].copy() for ii in idxs]
+
+        for j in neigh[i]:
+            key = (i, j) if i < j else (j, i)
+            ok = edge_cache.get(key)
+            if ok is None:
+                ok = world.edge_free(nodes[i], nodes[j], boxes)
+                edge_cache[key] = ok
+            if not ok:
+                continue
+            nd = g + float(np.linalg.norm(nodes[i] - nodes[j]))
+            if nd < dist[j]:
+                dist[j] = nd
+                parent[j] = i
+                h = float(np.linalg.norm(nodes[j] - nodes[1]))
+                heapq.heappush(pq, (nd + h, nd, j))
+
+    return None
+
+
+def validate_and_finish(path, start, goal, boxes, rng, smooth_budget=0.8):
+    raw = densify(path, min(0.36, world.MAX_STEP * 0.90))
+    ok, _ = world.path_ok(raw, start, goal, boxes)
+    if not ok:
+        return None
+
+    deadline = time.time() + smooth_budget
+    short = shortcut_path(raw, boxes, rng, deadline)
+    short = densify(short, min(0.38, world.MAX_STEP * 0.95))
+    ok, _ = world.path_ok(short, start, goal, boxes)
+    if ok:
+        return short
+    return raw
+
+
+def plan_one(pid, start, goal, boxes, anchors, milestones, global_deadline, rng_seed, first_budget):
+    rng = np.random.default_rng(rng_seed)
+
+    if world.edge_free(start, goal, boxes):
+        return densify([start, goal])
+
+    end_time = min(time.time() + first_budget, global_deadline)
+    attempt = 0
+    steps = [0.36, 0.32, 0.28, 0.24, 0.34]
+
+    while time.time() < end_time - 0.3:
+        remaining = end_time - time.time()
+        attempt_time = min(3.6, max(1.2, remaining))
+        step = steps[attempt % len(steps)]
+        attempt += 1
+
+        p = rrt_connect(start, goal, boxes, anchors, milestones, rng, attempt_time, step=step)
+        if p is not None:
+            ans = validate_and_finish(p, start, goal, boxes, rng, smooth_budget=min(0.9, max(0.1, end_time - time.time())))
+            if ans is not None:
+                return ans
+
+    # Fallback: lazy local roadmap using sampled anchors and experience.
+    if time.time() < global_deadline - 1.0:
+        p = lazy_prm_fallback(start, goal, boxes, anchors, milestones, rng, min(5.0, global_deadline - time.time() - 0.2))
+        if p is not None:
+            ans = validate_and_finish(p, start, goal, boxes, rng, smooth_budget=min(0.8, max(0.1, global_deadline - time.time())))
+            if ans is not None:
+                return ans
+
+    return None
+
+
+def main():
+    with open("instances.json", "r") as f:
+        data = json.load(f)
+
+    boxes = world.boxes_from_raw(data["scene_boxes"])
+    instances = data["instances"]
+
+    global_deadline = time.time() + 72.0
+    rng = np.random.default_rng(20240615)
+    anchors = make_anchor_points(boxes, rng, n_random=220)
+
+    results = {}
+    unsolved = []
+    milestones = []
+
+    ids = sorted(instances.keys())
+    for idx, pid in enumerate(ids):
+        start = as_np(instances[pid]["start"])
+        goal = as_np(instances[pid]["goal"])
+
+        remaining_ids = len(ids) - idx
+        available = max(1.0, global_deadline - time.time())
+        budget = min(7.0, max(3.0, 1.15 * available / max(1, remaining_ids)))
+
+        seed = 10000 + 7919 * int(pid.split("_")[1])
+        path = plan_one(pid, start, goal, boxes, anchors, milestones, global_deadline, seed, budget)
+
+        if path is None:
+            unsolved.append(pid)
+        else:
+            ok, msg = world.path_ok(path, start, goal, boxes)
+            if not ok:
+                unsolved.append(pid)
+            else:
+                results[pid] = path
+                # Keep experience for later queries; downsample long paths.
+                ds = max(1, len(path) // 80)
+                milestones.extend([q.copy() for q in path[::ds]])
+
+    # Spend remaining time on any failures.
+    for pid in list(unsolved):
+        if time.time() >= global_deadline - 0.5:
+            break
+        start = as_np(instances[pid]["start"])
+        goal = as_np(instances[pid]["goal"])
+        budget = max(2.0, global_deadline - time.time() - 0.2)
+        seed = 900000 + 104729 * int(pid.split("_")[1])
+        path = plan_one(pid, start, goal, boxes, anchors, milestones, global_deadline, seed, budget)
+        if path is not None:
+            ok, msg = world.path_ok(path, start, goal, boxes)
+            if ok:
+                results[pid] = path
+                unsolved.remove(pid)
+                ds = max(1, len(path) // 80)
+                milestones.extend([q.copy() for q in path[::ds]])
+
+    if unsolved:
+        raise RuntimeError("Failed to solve: " + ", ".join(unsolved))
+
+    out = {}
+    for pid in ids:
+        out[pid] = [[float(x) for x in q] for q in results[pid]]
+
+    out_path = os.environ.get("OUT", "answer.json")
+    with open(out_path, "w") as f:
+        json.dump(out, f)
+
+
+if __name__ == "__main__":
+    main()
+```

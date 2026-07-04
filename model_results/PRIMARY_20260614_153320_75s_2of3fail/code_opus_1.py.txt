@@ -1,0 +1,151 @@
+```python
+import os, json, numpy as np
+from world import (LOWER, UPPER, MAX_STEP, boxes_from_raw, collision_free,
+                   edge_free, path_ok)
+
+rng = np.random.default_rng(0)
+
+def plan_instance(start, goal, boxes, time_budget):
+    import time
+    t0 = time.time()
+    start = np.array(start, float)
+    goal = np.array(goal, float)
+
+    # Try direct
+    if edge_free(start, goal, boxes):
+        return densify([start, goal])
+
+    # RRT-connect
+    def sample():
+        if rng.random() < 0.1:
+            return goal.copy()
+        return LOWER + rng.random(7) * (UPPER - LOWER)
+
+    def steer(qfrom, qto, step=MAX_STEP*0.8):
+        d = qto - qfrom
+        n = np.linalg.norm(d)
+        if n <= step:
+            return qto.copy()
+        return qfrom + d / n * step
+
+    Ta = [start.copy()]
+    Pa = [-1]
+    Tb = [goal.copy()]
+    Pb = [-1]
+
+    def nearest(T, q):
+        ds = [np.linalg.norm(t - q) for t in T]
+        return int(np.argmin(ds))
+
+    def extend(T, P, q):
+        i = nearest(T, q)
+        qnew = steer(T[i], q)
+        if collision_free(qnew, boxes) and edge_free(T[i], qnew, boxes):
+            T.append(qnew)
+            P.append(i)
+            if np.linalg.norm(qnew - q) < 1e-9:
+                return len(T)-1, 'reached'
+            return len(T)-1, 'advanced'
+        return None, 'trapped'
+
+    def connect(T, P, q):
+        status = 'advanced'
+        idx = None
+        while status == 'advanced':
+            idx, status = extend(T, P, q)
+        return idx, status
+
+    treeA = (Ta, Pa)
+    treeB = (Tb, Pb)
+    swap = False
+
+    while time.time() - t0 < time_budget:
+        q = sample()
+        idx_new, st = extend(treeA[0], treeA[1], q)
+        if idx_new is not None:
+            qnew = treeA[0][idx_new]
+            idx_c, st2 = connect(treeB[0], treeB[1], qnew)
+            if st2 == 'reached':
+                # build path
+                pathA = []
+                i = idx_new
+                while i != -1:
+                    pathA.append(treeA[0][i]); i = treeA[1][i]
+                pathA.reverse()
+                pathB = []
+                i = idx_c
+                while i != -1:
+                    pathB.append(treeB[0][i]); i = treeB[1][i]
+                if swap:
+                    full = pathB[::-1] + pathA
+                else:
+                    full = pathA + pathB
+                # ensure orientation start..goal
+                if np.linalg.norm(full[0]-start) > 1e-6:
+                    full = full[::-1]
+                full[0] = start.copy()
+                full[-1] = goal.copy()
+                return shortcut(densify(full), boxes, t0, time_budget)
+        # swap
+        treeA, treeB = treeB, treeA
+        swap = not swap
+
+    return None
+
+def densify(path):
+    out = [np.array(path[0], float)]
+    for i in range(1, len(path)):
+        a = out[-1]; b = np.array(path[i], float)
+        d = np.linalg.norm(b - a)
+        n = max(1, int(np.ceil(d / (MAX_STEP*0.9))))
+        for k in range(1, n+1):
+            out.append(a + (b - a) * k / n)
+    return out
+
+def shortcut(path, boxes, t0, budget):
+    import time
+    path = [np.array(p, float) for p in path]
+    for _ in range(200):
+        if time.time() - t0 > budget:
+            break
+        if len(path) <= 2:
+            break
+        i = rng.integers(0, len(path)-1)
+        j = rng.integers(0, len(path)-1)
+        if abs(i - j) < 2:
+            continue
+        i, j = min(i, j), max(i, j)
+        if edge_free(path[i], path[j], boxes):
+            path = path[:i+1] + path[j:]
+    return densify(path)
+
+def main():
+    with open("instances.json") as f:
+        data = json.load(f)
+    boxes = boxes_from_raw(data["scene_boxes"])
+    instances = data["instances"]
+    result = {}
+    n = len(instances)
+    total_budget = 70.0
+    per = total_budget / n
+    for name, inst in instances.items():
+        start = np.array(inst["start"], float)
+        goal = np.array(inst["goal"], float)
+        path = None
+        for attempt in range(3):
+            path = plan_instance(start, goal, boxes, per * (attempt+1)/3 + per/2)
+            if path is not None:
+                ok, msg = path_ok(path, start, goal, boxes)
+                if ok:
+                    break
+                else:
+                    path = None
+        if path is None:
+            # fallback: just give straight (will fail but output something)
+            path = [start, goal]
+        result[name] = [list(map(float, p)) for p in path]
+    with open(os.environ["OUT"], "w") as f:
+        json.dump(result, f)
+
+main()
+```

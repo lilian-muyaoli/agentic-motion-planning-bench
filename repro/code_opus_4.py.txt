@@ -1,0 +1,168 @@
+```python
+import os, json, numpy as np
+import world
+from world import collision_free, edge_free, path_ok, boxes_from_raw, LOWER, UPPER, MAX_STEP
+
+rng = np.random.default_rng(42)
+
+def plan(start, goal, boxes, time_budget=5.0):
+    import time
+    t0 = time.time()
+    start = np.array(start, float)
+    goal = np.array(goal, float)
+
+    # RRT-connect
+    def sample():
+        return LOWER + rng.random(7) * (UPPER - LOWER)
+
+    def steer(qfrom, qto, step=MAX_STEP*0.8):
+        d = qto - qfrom
+        n = np.linalg.norm(d)
+        if n <= step:
+            return qto.copy()
+        return qfrom + d / n * step
+
+    treeA = [start]; parentA = [-1]
+    treeB = [goal]; parentB = [-1]
+
+    def extend(tree, parent, qrand):
+        # nearest
+        dists = [np.linalg.norm(q - qrand) for q in tree]
+        idx = int(np.argmin(dists))
+        qnear = tree[idx]
+        qnew = steer(qnear, qrand)
+        if collision_free(qnew, boxes) and edge_free(qnear, qnew, boxes):
+            tree.append(qnew); parent.append(idx)
+            return len(tree)-1, qnew
+        return None, None
+
+    def connect(tree, parent, qtarget):
+        last_idx = None
+        while True:
+            dists = [np.linalg.norm(q - qtarget) for q in tree]
+            idx = int(np.argmin(dists))
+            qnear = tree[idx]
+            qnew = steer(qnear, qtarget)
+            if collision_free(qnew, boxes) and edge_free(qnear, qnew, boxes):
+                tree.append(qnew); parent.append(idx)
+                last_idx = len(tree)-1
+                if np.linalg.norm(qnew - qtarget) < 1e-6:
+                    return "reached", last_idx
+                if np.linalg.norm(qnew - qtarget) < MAX_STEP*0.8:
+                    # try direct connect
+                    if edge_free(qnew, qtarget, boxes):
+                        tree.append(qtarget.copy()); parent.append(last_idx)
+                        return "reached", len(tree)-1
+            else:
+                return "trapped", last_idx
+            # avoid infinite loop
+            if time.time()-t0 > time_budget:
+                return "trapped", last_idx
+
+    grow_A = True
+    while time.time() - t0 < time_budget:
+        qrand = sample()
+        if not collision_free(qrand, boxes):
+            continue
+        if grow_A:
+            ti, qnew = extend(treeA, parentA, qrand)
+            if ti is not None:
+                status, bi = connect(treeB, parentB, qnew)
+                if status == "reached":
+                    # build path
+                    pa = []
+                    i = ti
+                    while i != -1:
+                        pa.append(treeA[i]); i = parentA[i]
+                    pa = pa[::-1]
+                    pb = []
+                    i = bi
+                    while i != -1:
+                        pb.append(treeB[i]); i = parentB[i]
+                    return pa + pb
+        else:
+            ti, qnew = extend(treeB, parentB, qrand)
+            if ti is not None:
+                status, bi = connect(treeA, parentA, qnew)
+                if status == "reached":
+                    pa = []
+                    i = bi
+                    while i != -1:
+                        pa.append(treeA[i]); i = parentA[i]
+                    pa = pa[::-1]
+                    pb = []
+                    i = ti
+                    while i != -1:
+                        pb.append(treeB[i]); i = parentB[i]
+                    return pa + pb
+        grow_A = not grow_A
+    return None
+
+def shortcut(path, boxes, iters=200):
+    path = [np.array(p, float) for p in path]
+    for _ in range(iters):
+        if len(path) <= 2:
+            break
+        i = rng.integers(0, len(path)-1)
+        j = rng.integers(0, len(path)-1)
+        if abs(i-j) < 2:
+            continue
+        a, b = min(i,j), max(i,j)
+        if np.linalg.norm(path[b]-path[a]) <= MAX_STEP and edge_free(path[a], path[b], boxes):
+            path = path[:a+1] + path[b:]
+    return path
+
+def ensure_steps(path):
+    # split segments larger than MAX_STEP
+    out = [path[0]]
+    for k in range(1, len(path)):
+        a = out[-1]; b = path[k]
+        d = np.linalg.norm(b-a)
+        if d > MAX_STEP:
+            n = int(np.ceil(d / (MAX_STEP*0.95)))
+            for t in np.linspace(0,1,n+1)[1:]:
+                out.append(a + t*(b-a))
+        else:
+            out.append(b)
+    return out
+
+def main():
+    data = json.load(open("instances.json"))
+    boxes = boxes_from_raw(data["scene_boxes"])
+    result = {}
+    import time
+    for name, inst in data["instances"].items():
+        start = np.array(inst["start"], float)
+        goal = np.array(inst["goal"], float)
+        path = None
+        for attempt in range(6):
+            p = plan(start, goal, boxes, time_budget=5.0)
+            if p is not None:
+                path = p
+                break
+        if path is None:
+            # fallback: just give straight (will fail but output something)
+            path = [start, goal]
+        else:
+            path = shortcut(path, boxes, iters=150)
+            path = ensure_steps(path)
+        # verify
+        ok, msg = path_ok([np.array(p) for p in path], start, goal, boxes)
+        if not ok:
+            # retry with more time
+            for attempt in range(4):
+                p = plan(start, goal, boxes, time_budget=6.0)
+                if p is not None:
+                    p2 = ensure_steps(shortcut(p, boxes, iters=150))
+                    ok2, _ = path_ok([np.array(x) for x in p2], start, goal, boxes)
+                    if ok2:
+                        path = p2
+                        ok = True
+                        break
+        result[name] = [list(map(float, p)) for p in path]
+        print(name, "ok" if ok else "FAIL", len(path))
+    json.dump(result, open(os.environ["OUT"], "w"))
+
+if __name__ == "__main__":
+    main()
+```

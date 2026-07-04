@@ -1,0 +1,384 @@
+```python
+import os
+import json
+import time
+import heapq
+import numpy as np
+
+import world
+
+try:
+    from scipy.spatial import cKDTree
+except Exception:
+    cKDTree = None
+
+
+BOXES = None
+GLOBAL_DEADLINE = None
+
+
+def as_array(x):
+    return np.asarray(x, dtype=float)
+
+
+def cleanup_path(path):
+    out = []
+    for q in path:
+        q = np.asarray(q, dtype=float)
+        if not out or np.linalg.norm(q - out[-1]) > 1e-10:
+            out.append(q)
+    return out
+
+
+def densify_path(path, max_step=0.38):
+    path = cleanup_path(path)
+    out = [path[0]]
+    for a, b in zip(path[:-1], path[1:]):
+        d = float(np.linalg.norm(b - a))
+        n = int(np.ceil(d / max_step))
+        for k in range(1, n + 1):
+            out.append(a + (k / n) * (b - a))
+    out[0] = path[0].copy()
+    out[-1] = path[-1].copy()
+    return cleanup_path(out)
+
+
+def valid_path(path, start, goal):
+    if path is None or len(path) < 2:
+        return False
+    dense = densify_path(path)
+    ok, _ = world.path_ok(dense, start, goal, BOXES)
+    return ok
+
+
+class Tree:
+    def __init__(self, root, label, capacity):
+        self.nodes = np.empty((capacity, 7), dtype=float)
+        self.parents = np.full(capacity, -1, dtype=np.int32)
+        self.nodes[0] = root
+        self.n = 1
+        self.label = label
+
+    def add(self, q, parent):
+        if self.n >= len(self.nodes):
+            oldn = self.nodes
+            oldp = self.parents
+            self.nodes = np.empty((len(oldn) * 2, 7), dtype=float)
+            self.parents = np.full(len(oldp) * 2, -1, dtype=np.int32)
+            self.nodes[:len(oldn)] = oldn
+            self.parents[:len(oldp)] = oldp
+        i = self.n
+        self.nodes[i] = q
+        self.parents[i] = parent
+        self.n += 1
+        return i
+
+    def nearest(self, q):
+        diff = self.nodes[:self.n] - q
+        return int(np.argmin(np.einsum("ij,ij->i", diff, diff)))
+
+    def path_to_root(self, idx):
+        p = []
+        while idx >= 0:
+            p.append(self.nodes[idx].copy())
+            idx = int(self.parents[idx])
+        p.reverse()
+        return p
+
+    def random_node(self, rng):
+        return self.nodes[int(rng.integers(0, self.n))].copy()
+
+
+def make_templates():
+    raw = [
+        [0.0, -0.65, 0.0, -2.45, 0.0, 2.55, 0.0],
+        [1.35, -0.55, 0.0, -2.45, 0.0, 2.70, 0.0],
+        [-1.35, -0.55, 0.0, -2.45, 0.0, 2.70, 0.0],
+        [2.25, 0.55, 0.0, -2.55, 0.0, 3.00, 0.0],
+        [-2.25, 0.55, 0.0, -2.55, 0.0, 3.00, 0.0],
+        [0.0, 1.15, 0.0, -1.95, 0.0, 2.45, 0.0],
+        [0.0, -1.15, 0.0, -1.95, 0.0, 2.45, 0.0],
+        [1.75, 0.25, 1.2, -2.25, -1.0, 2.80, 1.0],
+        [-1.75, 0.25, -1.2, -2.25, 1.0, 2.80, -1.0],
+        [2.65, 1.20, 0.7, -2.70, -0.8, 3.20, 0.4],
+        [-2.65, 1.20, -0.7, -2.70, 0.8, 3.20, -0.4],
+    ]
+    out = []
+    for q in raw:
+        q = np.clip(np.asarray(q, dtype=float), world.LOWER, world.UPPER)
+        out.append(q)
+    return out
+
+
+TEMPLATES = make_templates()
+
+
+def sampler_factory(start, goal, rng):
+    span = world.UPPER - world.LOWER
+
+    def sample(active=None, other=None):
+        r = rng.random()
+        if r < 0.05:
+            return goal.copy()
+        if r < 0.10:
+            return start.copy()
+        if r < 0.18 and other is not None and other.n > 0:
+            return other.random_node(rng)
+        if r < 0.36:
+            base = TEMPLATES[int(rng.integers(0, len(TEMPLATES)))].copy()
+            noise = rng.normal(0.0, [0.35, 0.28, 0.55, 0.25, 0.65, 0.25, 0.75])
+            return np.clip(base + noise, world.LOWER, world.UPPER)
+        if r < 0.52:
+            q = world.LOWER + rng.random(7) * span
+            q[0] = rng.choice([-1.0, 1.0]) * rng.uniform(1.05, 2.85)
+            q[3] = rng.uniform(-2.95, -1.25)
+            q[5] = rng.uniform(2.0, 3.65)
+            return np.clip(q, world.LOWER, world.UPPER)
+        return world.LOWER + rng.random(7) * span
+
+    return sample
+
+
+def rrt_connect(start, goal, seed, time_limit, step=0.34, max_iter=200000):
+    rng = np.random.default_rng(seed)
+    cap = max(1000, min(max_iter * 3 + 100, 500000))
+    ts = Tree(start, "start", cap)
+    tg = Tree(goal, "goal", cap)
+    sample = sampler_factory(start, goal, rng)
+    end_time = min(time.time() + time_limit, GLOBAL_DEADLINE)
+
+    def extend(tree, target):
+        idx = tree.nearest(target)
+        qnear = tree.nodes[idx]
+        v = target - qnear
+        d = float(np.linalg.norm(v))
+        if d < 1e-11:
+            return "reached", idx
+        if d <= step:
+            qnew = target.copy()
+            reached = True
+        else:
+            qnew = qnear + (step / d) * v
+            reached = False
+        if world.edge_free(qnear, qnew, BOXES):
+            ni = tree.add(qnew, idx)
+            return ("reached" if reached else "advanced"), ni
+        return "trapped", idx
+
+    def connect(tree, target):
+        last = None
+        while time.time() < end_time:
+            status, idx = extend(tree, target)
+            if status == "trapped":
+                return False, idx
+            last = idx
+            if status == "reached":
+                return True, idx
+        return False, last if last is not None else 0
+
+    ta, tb = ts, tg
+    for it in range(max_iter):
+        if time.time() >= end_time:
+            break
+
+        qrand = sample(ta, tb)
+        status, ia = extend(ta, qrand)
+        if status != "trapped":
+            reached, ib = connect(tb, ta.nodes[ia])
+            if reached:
+                pa = ta.path_to_root(ia)
+                pb = tb.path_to_root(ib)
+                if ta.label == "start":
+                    path = pa + pb[::-1][1:]
+                else:
+                    path = pb + pa[::-1][1:]
+                path = cleanup_path(path)
+                if valid_path(path, start, goal):
+                    return densify_path(path)
+        ta, tb = tb, ta
+
+    return None
+
+
+def shortcut_path(path, start, goal, time_budget=0.4, seed=0):
+    if path is None:
+        return None
+    rng = np.random.default_rng(seed)
+    path = cleanup_path(path)
+    best = list(path)
+    end = min(time.time() + time_budget, GLOBAL_DEADLINE)
+    while time.time() < end and len(best) > 3:
+        i = int(rng.integers(0, len(best) - 2))
+        j = int(rng.integers(i + 2, len(best)))
+        if np.linalg.norm(best[j] - best[i]) < 1e-9:
+            continue
+        if world.edge_free(best[i], best[j], BOXES, res=0.02):
+            cand = best[: i + 1] + best[j:]
+            dense = densify_path(cand)
+            ok, _ = world.path_ok(dense, start, goal, BOXES)
+            if ok:
+                best = cand
+    return densify_path(best)
+
+
+def prm_fallback(start, goal, seed, time_limit):
+    if cKDTree is None:
+        return None
+    rng = np.random.default_rng(seed)
+    end_time = min(time.time() + time_limit, GLOBAL_DEADLINE)
+    span = world.UPPER - world.LOWER
+
+    nodes = [start.copy(), goal.copy()]
+    for q in TEMPLATES:
+        if time.time() >= end_time:
+            break
+        if world.collision_free(q, BOXES):
+            nodes.append(q.copy())
+
+    target_n = 900
+    attempts = 0
+    while len(nodes) < target_n and time.time() < end_time:
+        attempts += 1
+        if attempts % 5 == 0:
+            base = TEMPLATES[int(rng.integers(0, len(TEMPLATES)))]
+            q = np.clip(base + rng.normal(0, [0.55, 0.45, 0.85, 0.40, 0.9, 0.45, 0.9]), world.LOWER, world.UPPER)
+        else:
+            q = world.LOWER + rng.random(7) * span
+            if rng.random() < 0.3:
+                q[0] = rng.choice([-1.0, 1.0]) * rng.uniform(1.0, 2.85)
+                q[3] = rng.uniform(-2.95, -1.15)
+                q[5] = rng.uniform(1.8, 3.7)
+        if world.collision_free(q, BOXES):
+            nodes.append(q.copy())
+
+    if len(nodes) < 20:
+        return None
+
+    arr = np.asarray(nodes)
+    tree = cKDTree(arr)
+    k = min(45, len(nodes))
+    neigh_d, neigh_i = tree.query(arr, k=k)
+
+    dist = np.full(len(nodes), np.inf)
+    parent = np.full(len(nodes), -1, dtype=np.int32)
+    dist[0] = 0.0
+    pq = [(0.0, 0)]
+    checked = {}
+
+    while pq and time.time() < end_time:
+        du, u = heapq.heappop(pq)
+        if du != dist[u]:
+            continue
+        if u == 1:
+            raw = []
+            x = 1
+            while x >= 0:
+                raw.append(arr[x].copy())
+                x = int(parent[x])
+            raw.reverse()
+            dense = densify_path(raw)
+            ok, _ = world.path_ok(dense, start, goal, BOXES)
+            if ok:
+                return dense
+            return None
+
+        for v in neigh_i[u][1:]:
+            v = int(v)
+            key = (u, v) if u < v else (v, u)
+            good = checked.get(key)
+            if good is None:
+                good = world.edge_free(arr[u], arr[v], BOXES, res=0.02)
+                checked[key] = good
+            if not good:
+                continue
+            nd = du + float(np.linalg.norm(arr[v] - arr[u]))
+            if nd < dist[v]:
+                dist[v] = nd
+                parent[v] = u
+                heapq.heappush(pq, (nd, v))
+    return None
+
+
+def plan_instance(name, start, goal, seed_base, instance_deadline):
+    if world.edge_free(start, goal, BOXES):
+        return densify_path([start, goal])
+
+    attempts = 0
+    steps = [0.34, 0.27, 0.21, 0.38, 0.30]
+    while time.time() < instance_deadline and time.time() < GLOBAL_DEADLINE:
+        step = steps[attempts % len(steps)]
+        chunk = min(2.2 + 0.4 * attempts, instance_deadline - time.time(), GLOBAL_DEADLINE - time.time())
+        if chunk <= 0:
+            break
+        p = rrt_connect(start, goal, seed_base + 97 * attempts, chunk, step=step)
+        if p is not None:
+            p2 = shortcut_path(p, start, goal, time_budget=min(0.45, max(0.0, instance_deadline - time.time())),
+                               seed=seed_base + 10000 + attempts)
+            if p2 is not None and valid_path(p2, start, goal):
+                return p2
+            if valid_path(p, start, goal):
+                return p
+        attempts += 1
+
+    rem = min(max(0.0, instance_deadline - time.time()), max(0.0, GLOBAL_DEADLINE - time.time()))
+    if rem > 1.0:
+        p = prm_fallback(start, goal, seed_base + 55555, rem)
+        if p is not None and valid_path(p, start, goal):
+            return shortcut_path(p, start, goal, time_budget=0.2, seed=seed_base + 77777) or p
+
+    return None
+
+
+def main():
+    global BOXES, GLOBAL_DEADLINE
+
+    t0 = time.time()
+    GLOBAL_DEADLINE = t0 + 73.0
+
+    with open("instances.json", "r") as f:
+        data = json.load(f)
+
+    BOXES = world.boxes_from_raw(data["scene_boxes"])
+    instances = data["instances"]
+    names = sorted(instances.keys())
+
+    results = {}
+    failed = []
+
+    for idx, name in enumerate(names):
+        start = as_array(instances[name]["start"])
+        goal = as_array(instances[name]["goal"])
+
+        remaining_instances = len(names) - idx
+        remaining_time = max(1.0, GLOBAL_DEADLINE - time.time())
+        alloc = max(4.0, 0.92 * remaining_time / remaining_instances)
+        inst_deadline = min(GLOBAL_DEADLINE, time.time() + alloc)
+
+        p = plan_instance(name, start, goal, 12345 + 1009 * idx, inst_deadline)
+        if p is None or not valid_path(p, start, goal):
+            failed.append((idx, name, start, goal))
+        else:
+            results[name] = [[float(x) for x in q] for q in p]
+
+    for idx, name, start, goal in failed:
+        if time.time() >= GLOBAL_DEADLINE:
+            break
+        p = plan_instance(name, start, goal, 987654 + 2027 * idx, GLOBAL_DEADLINE)
+        if p is not None and valid_path(p, start, goal):
+            results[name] = [[float(x) for x in q] for q in p]
+
+    missing = [n for n in names if n not in results]
+    if missing:
+        for name in missing:
+            start = as_array(instances[name]["start"])
+            goal = as_array(instances[name]["goal"])
+            results[name] = [[float(x) for x in start], [float(x) for x in goal]]
+
+    out_path = os.environ["OUT"]
+    with open(out_path, "w") as f:
+        json.dump(results, f)
+
+
+if __name__ == "__main__":
+    main()
+```

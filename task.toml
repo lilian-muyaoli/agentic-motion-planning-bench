@@ -1,0 +1,17 @@
+schema_version = "1.0"
+
+[metadata]
+name = "franka-motion-planning"
+description = "Find collision-free joint-space paths for a 7-DOF Franka Panda through a cluttered scene, for 12 detour-requiring instances, within a wall-clock budget."
+tags = ["robotics", "motion-planning", "search", "code-execution"]
+difficulty = "hard"
+estimated_minutes = 40
+
+[environment]
+os = "linux"
+
+[agent]
+user = "root"
+
+# The verifier reads the agent's produced paths.
+artifacts = ["/output/paths.json"]

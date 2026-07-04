@@ -1,0 +1,171 @@
+```python
+import os
+import sys
+import json
+import numpy as np
+import random
+
+# Import world model components
+from world import LOWER, UPPER, collision_free, edge_free, boxes_from_raw, path_ok
+
+class Node:
+    def __init__(self, q, parent=None):
+        self.q = q
+        self.parent = parent
+
+def get_path(node):
+    path = []
+    curr = node
+    while curr is not None:
+        path.append(curr.q)
+        curr = curr.parent
+    return path[::-1]
+
+def rrt_connect(start, goal, boxes, max_iter=3000, step_size=0.25):
+    V_start = [Node(start)]
+    V_goal = [Node(goal)]
+    
+    Q_start = [start]
+    Q_goal = [goal]
+    
+    V1, V2 = V_start, V_goal
+    Q1, Q2 = Q_start, Q_goal
+    swapped = False
+    
+    for r_iter in range(max_iter):
+        if random.random() < 0.05:
+            q_rand = random.choice(Q2)
+        else:
+            q_rand = np.random.uniform(LOWER, UPPER)
+            
+        # Find nearest in V1
+        arr1 = np.array(Q1)
+        dists1 = np.sum((arr1 - q_rand)**2, axis=1)
+        idx_near1 = np.argmin(dists1)
+        n_near1 = V1[idx_near1]
+        
+        diff = q_rand - n_near1.q
+        d = np.linalg.norm(diff)
+        if d > step_size:
+            q_new = n_near1.q + (diff / d) * step_size
+        else:
+            q_new = q_rand
+            
+        if edge_free(n_near1.q, q_new, boxes):
+            n_new = Node(q_new, n_near1)
+            V1.append(n_new)
+            Q1.append(q_new)
+            
+            # Try to connect V2 to q_new
+            arr2 = np.array(Q2)
+            dists2 = np.sum((arr2 - q_new)**2, axis=1)
+            idx_near2 = np.argmin(dists2)
+            n_near2 = V2[idx_near2]
+            
+            curr_node = n_near2
+            connected = False
+            while True:
+                diff2 = q_new - curr_node.q
+                d2 = np.linalg.norm(diff2)
+                if d2 <= step_size:
+                    if edge_free(curr_node.q, q_new, boxes):
+                        n_conn = Node(q_new, curr_node)
+                        V2.append(n_conn)
+                        Q2.append(q_new)
+                        connected = True
+                    break
+                else:
+                    q_step = curr_node.q + (diff2 / d2) * step_size
+                    if edge_free(curr_node.q, q_step, boxes):
+                        n_step = Node(q_step, curr_node)
+                        V2.append(n_step)
+                        Q2.append(q_step)
+                        curr_node = n_step
+                    else:
+                        break
+            
+            if connected:
+                path1 = get_path(n_new)
+                path2 = get_path(V2[-1])
+                if swapped:
+                    return path2 + path1[::-1][1:]
+                else:
+                    return path1 + path2[::-1][1:]
+                
+        V1, V2 = V2, V1
+        Q1, Q2 = Q2, Q1
+        swapped = not swapped
+        
+    return None
+
+def shortcut_path(path, boxes, num_steps=100):
+    path = list(path)
+    for _ in range(num_steps):
+        if len(path) <= 2:
+            break
+        i = random.randint(0, len(path) - 3)
+        j = random.randint(i + 2, len(path) - 1)
+        if edge_free(path[i], path[j], boxes):
+            path = path[:i+1] + path[j:]
+    return path
+
+def interpolate_path(path, max_step=0.4):
+    new_path = [path[0]]
+    for i in range(len(path) - 1):
+        q1 = path[i]
+        q2 = path[i+1]
+        d = np.linalg.norm(q2 - q1)
+        if d > max_step:
+            n = int(np.ceil(d / max_step))
+            for t in np.linspace(0, 1, n+1)[1:]:
+                new_path.append(q1 + t * (q2 - q1))
+        else:
+            new_path.append(q2)
+    return new_path
+
+def main():
+    # Load instances
+    with open("instances.json", "r") as f:
+        data = json.load(f)
+        
+    raw_boxes = data["scene_boxes"]
+    boxes = boxes_from_raw(raw_boxes)
+    
+    results = {}
+    
+    for name, inst in data["instances"].items():
+        start = np.array(inst["start"])
+        goal = np.array(inst["goal"])
+        
+        # Robust multi-attempt planning with adaptive step sizes
+        path = None
+        for attempt in range(5):
+            step_size = 0.3 - attempt * 0.05
+            path = rrt_connect(start, goal, boxes, max_iter=4000, step_size=step_size)
+            if path is not None:
+                break
+                
+        if path is None:
+            print(f"Failed to find path for {name}")
+            continue
+            
+        # Post-process path
+        path = shortcut_path(path, boxes, num_steps=120)
+        path = interpolate_path(path, max_step=0.4)
+        
+        # Verify path validity
+        ok, msg = path_ok(path, start, goal, boxes)
+        if not ok:
+            print(f"Validation failed for {name}: {msg}")
+        
+        # Convert to list of lists for JSON serialization
+        results[name] = [q.tolist() for q in path]
+        
+    # Write output to the specified environment variable path
+    out_path = os.environ.get("OUT", "output.json")
+    with open(out_path, "w") as f:
+        json.dump(results, f, indent=2)
+
+if __name__ == "__main__":
+    main()
+```

@@ -1,0 +1,169 @@
+An elegant and highly efficient Bi-directional RRT (RRT-Connect) planner with path shortcutting/smoothing to solve all 12 motion planning instances for the 7-DOF Franka Panda arm.
+
+```python
+import os
+import json
+import numpy as np
+import random
+import time
+from world import LOWER, UPPER, LINK_RADIUS, MAX_STEP, EDGE_RES, boxes_from_raw, edge_free, path_ok
+
+# Set random seeds for reproducibility
+random.seed(42)
+np.random.seed(42)
+
+class Node:
+    def __init__(self, q, parent=None):
+        self.q = q
+        self.parent = parent
+
+def rrt_connect(q_start, q_goal, boxes, max_step=MAX_STEP, timeout=5.0):
+    V1 = [Node(q_start)]
+    V2 = [Node(q_goal)]
+    
+    start_time = time.time()
+    step_size = 0.3  # Slightly smaller than MAX_STEP for safer exploration
+    
+    def nearest(V, q):
+        qs = np.array([n.q for n in V])
+        dists = np.linalg.norm(qs - q, axis=1)
+        idx = np.argmin(dists)
+        return V[idx]
+    
+    def extend(V, q_target):
+        n_near = nearest(V, q_target)
+        d = q_target - n_near.q
+        dist = np.linalg.norm(d)
+        if dist <= step_size:
+            q_new = q_target
+        else:
+            q_new = n_near.q + (d / dist) * step_size
+        
+        if edge_free(n_near.q, q_new, boxes):
+            n_new = Node(q_new, n_near)
+            V.append(n_new)
+            if np.linalg.norm(q_new - q_target) < 1e-6:
+                return "reached", n_new
+            return "advanced", n_new
+        return "trapped", None
+
+    def connect(V, q_target):
+        status = "advanced"
+        n_last = None
+        while status == "advanced":
+            status, n_new = extend(V, q_target)
+            if n_new is not None:
+                n_last = n_new
+        return status, n_last
+
+    tree_a = V1
+    tree_b = V2
+    swapped = False
+    
+    while time.time() - start_time < timeout:
+        if random.random() < 0.1:
+            # Bias towards the other tree
+            target_node = tree_b[random.randint(0, len(tree_b)-1)]
+            q_rand = target_node.q
+        else:
+            q_rand = np.random.uniform(LOWER, UPPER)
+            
+        status, n_new = extend(tree_a, q_rand)
+        if status != "trapped":
+            status_conn, n_conn = connect(tree_b, n_new.q)
+            if status_conn == "reached":
+                path_a = []
+                curr = n_new
+                while curr is not None:
+                    path_a.append(curr.q)
+                    curr = curr.parent
+                path_a.reverse()
+                
+                path_b = []
+                curr = n_conn
+                while curr is not None:
+                    path_b.append(curr.q)
+                    curr = curr.parent
+                
+                if swapped:
+                    path = path_b[::-1] + path_a[::-1][1:]
+                else:
+                    path = path_a + path_b[1:]
+                
+                return path
+                
+        tree_a, tree_b = tree_b, tree_a
+        swapped = not swapped
+        
+    return None
+
+def smooth_path(path, boxes, max_step=MAX_STEP, max_time=0.5, max_iter=150):
+    path = list(path)
+    start_time = time.time()
+    for _ in range(max_iter):
+        if time.time() - start_time > max_time:
+            break
+        if len(path) <= 2:
+            break
+        i = np.random.randint(0, len(path) - 1)
+        j = np.random.randint(i + 1, len(path))
+        if j - i <= 1:
+            continue
+        q1 = path[i]
+        q2 = path[j]
+        dist = np.linalg.norm(q2 - q1)
+        num_steps = max(1, int(np.ceil(dist / max_step)))
+        steps = [q1 + t * (q2 - q1) for t in np.linspace(0, 1, num_steps + 1)]
+        
+        valid = True
+        for k in range(len(steps) - 1):
+            if not edge_free(steps[k], steps[k+1], boxes):
+                valid = False
+                break
+        if valid:
+            path = path[:i] + steps + path[j+1:]
+    return path
+
+def main():
+    # Load instances
+    with open("instances.json", "r") as f:
+        data = json.load(f)
+
+    boxes = boxes_from_raw(data["scene_boxes"])
+    instances = data["instances"]
+    
+    results = {}
+    for name, inst in instances.items():
+        q_start = np.array(inst["start"])
+        q_goal = np.array(inst["goal"])
+        
+        # Find path using RRT-Connect
+        path = None
+        for attempt in range(5):
+            path = rrt_connect(q_start, q_goal, boxes, timeout=5.0)
+            if path is not None:
+                break
+        
+        if path is None:
+            print(f"Failed to find path for {name}")
+            continue
+            
+        # Smooth path to reduce waypoints and step sizes
+        path = smooth_path(path, boxes, max_step=MAX_STEP, max_time=0.5, max_iter=150)
+        
+        # Verify path correctness
+        ok, msg = path_ok(path, q_start, q_goal, boxes)
+        if not ok:
+            print(f"Path verification failed for {name}: {msg}")
+        
+        # Convert to list of lists for JSON serialization
+        results[name] = [q.tolist() for q in path]
+        
+    # Write output
+    out_path = os.environ.get("OUT", "output.json")
+    with open(out_path, "w") as f:
+        json.dump(results, f, indent=2)
+
+if __name__ == "__main__":
+    main()
+```

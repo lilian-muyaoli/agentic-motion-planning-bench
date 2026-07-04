@@ -1,0 +1,142 @@
+```python
+import os, json, numpy as np
+import world
+
+np.random.seed(0)
+
+with open("instances.json") as f:
+    data = json.load(f)
+
+boxes = world.boxes_from_raw(data["scene_boxes"])
+LOWER = world.LOWER
+UPPER = world.UPPER
+MAX_STEP = data["max_step"]
+
+def sample():
+    return LOWER + np.random.rand(7) * (UPPER - LOWER)
+
+def rrt_connect(start, goal, boxes, max_iter=4000, step=0.35):
+    if world.edge_free(start, goal, boxes):
+        return [start, goal]
+    Ta = [start]
+    Pa = [-1]
+    Tb = [goal]
+    Pb = [-1]
+
+    def nearest(T, q):
+        d = [np.linalg.norm(t - q) for t in T]
+        return int(np.argmin(d))
+
+    def extend(T, P, q):
+        i = nearest(T, q)
+        qn = T[i]
+        d = np.linalg.norm(q - qn)
+        if d < 1e-9:
+            return i, "reached"
+        qnew = qn + (q - qn) * min(step, d) / d
+        if not world.collision_free(qnew, boxes):
+            return None, "trapped"
+        if not world.edge_free(qn, qnew, boxes):
+            return None, "trapped"
+        T.append(qnew)
+        P.append(i)
+        if np.linalg.norm(qnew - q) < 1e-9:
+            return len(T) - 1, "reached"
+        return len(T) - 1, "advanced"
+
+    def connect(T, P, q):
+        status = "advanced"
+        idx = None
+        while status == "advanced":
+            idx, status = extend(T, P, q)
+            if idx is None:
+                return None, "trapped"
+        return idx, status
+
+    TA, PA, TB, PB = Ta, Pa, Tb, Pb
+    swapped = False
+    for it in range(max_iter):
+        qrand = sample()
+        if not world.collision_free(qrand, boxes):
+            continue
+        idx, status = extend(TA, PA, qrand)
+        if idx is not None:
+            qnew = TA[idx]
+            cidx, cstatus = connect(TB, PB, qnew)
+            if cstatus == "reached":
+                # build path
+                pathA = []
+                i = idx
+                while i != -1:
+                    pathA.append(TA[i])
+                    i = PA[i]
+                pathA.reverse()
+                pathB = []
+                j = cidx
+                while j != -1:
+                    pathB.append(TB[j])
+                    j = PB[j]
+                if swapped:
+                    full = pathB[::-1] + pathA
+                else:
+                    full = pathA + pathB
+                return full
+        # swap
+        TA, PA, TB, PB = TB, PB, TA, PA
+        swapped = not swapped
+    return None
+
+def shortcut(path, boxes, iters=200):
+    path = [np.array(p) for p in path]
+    for _ in range(iters):
+        if len(path) <= 2:
+            break
+        i = np.random.randint(0, len(path) - 1)
+        j = np.random.randint(0, len(path) - 1)
+        if abs(i - j) < 2:
+            continue
+        a, b = min(i, j), max(i, j)
+        if world.edge_free(path[a], path[b], boxes):
+            path = path[:a+1] + path[b:]
+    return path
+
+def enforce_step(path, max_step):
+    out = [path[0]]
+    for k in range(1, len(path)):
+        a = out[-1]
+        b = path[k]
+        d = np.linalg.norm(b - a)
+        if d > max_step:
+            n = int(np.ceil(d / max_step))
+            for t in range(1, n + 1):
+                out.append(a + (b - a) * t / n)
+        else:
+            out.append(b)
+    return out
+
+OUT = {}
+for name, inst in data["instances"].items():
+    start = np.array(inst["start"])
+    goal = np.array(inst["goal"])
+    sol = None
+    for attempt in range(6):
+        np.random.seed(attempt + 1)
+        sol = rrt_connect(start, goal, boxes, max_iter=5000)
+        if sol is not None:
+            break
+    if sol is None:
+        # fallback: just endpoints (will fail but output something)
+        sol = [start, goal]
+    sol = shortcut(sol, boxes, iters=300)
+    sol[0] = start
+    sol[-1] = goal
+    sol = enforce_step(sol, MAX_STEP)
+    sol[0] = start
+    sol[-1] = goal
+    ok, msg = world.path_ok(sol, start, goal, boxes)
+    print(name, ok, msg, "len", len(sol))
+    OUT[name] = [list(map(float, q)) for q in sol]
+
+with open(os.environ["OUT"], "w") as f:
+    json.dump(OUT, f)
+```

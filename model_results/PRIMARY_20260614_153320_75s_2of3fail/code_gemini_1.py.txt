@@ -1,0 +1,189 @@
+```python
+import json
+import os
+import time
+import numpy as np
+from world import LOWER, UPPER, collision_free, edge_free, boxes_from_raw, path_ok
+
+class Node:
+    def __init__(self, q, parent=None):
+        self.q = q
+        self.parent = parent
+
+class Tree:
+    def __init__(self, q_init):
+        self.nodes = [Node(q_init)]
+        self.qs = np.array([q_init])
+        
+    def add_node(self, q, parent):
+        self.nodes.append(Node(q, parent))
+        self.qs = np.vstack([self.qs, q])
+        
+    def nearest(self, q):
+        dists = np.linalg.norm(self.qs - q, axis=1)
+        idx = np.argmin(dists)
+        return self.nodes[idx]
+        
+    def __len__(self):
+        return len(self.nodes)
+
+def get_path(node):
+    path = []
+    curr = node
+    while curr is not None:
+        path.append(curr.q)
+        curr = curr.parent
+    return path[::-1]
+
+def rrt_connect(q_start, q_goal, boxes, max_time=4.5, step_size=0.25):
+    t0 = time.time()
+    
+    if not collision_free(q_start, boxes) or not collision_free(q_goal, boxes):
+        return None
+        
+    T1 = Tree(q_start)
+    T2 = Tree(q_goal)
+    
+    def step_towards(q_from, q_to, step):
+        d = q_to - q_from
+        dist = np.linalg.norm(d)
+        if dist < 1e-6:
+            return q_to
+        if dist <= step:
+            return q_to
+        return q_from + (d / dist) * step
+
+    swap = False
+    while time.time() - t0 < max_time:
+        tree1 = T1 if not swap else T2
+        tree2 = T2 if not swap else T1
+        
+        # Sample with a slight bias towards the other tree
+        if np.random.rand() < 0.05:
+            q_rand = tree2.nodes[np.random.choice(len(tree2))].q
+        else:
+            q_rand = np.random.uniform(LOWER, UPPER)
+            
+        n_near = tree1.nearest(q_rand)
+        q_new = step_towards(n_near.q, q_rand, step_size)
+        
+        if edge_free(n_near.q, q_new, boxes):
+            tree1.add_node(q_new, n_near)
+            n_new = tree1.nodes[-1]
+            
+            # Try to connect tree2 to q_new
+            n_near2 = tree2.nearest(q_new)
+            curr_node = n_near2
+            connected = False
+            while True:
+                q_next = step_towards(curr_node.q, q_new, step_size)
+                if edge_free(curr_node.q, q_next, boxes):
+                    tree2.add_node(q_next, curr_node)
+                    curr_node = tree2.nodes[-1]
+                    if np.linalg.norm(q_next - q_new) < 1e-6:
+                        connected = True
+                        break
+                else:
+                    break
+            
+            if connected:
+                path1 = get_path(n_new)
+                path2 = get_path(curr_node)
+                if swap:
+                    return path2 + path1[::-1][1:]
+                else:
+                    return path1 + path2[::-1][1:]
+                    
+        swap = not swap
+    return None
+
+def shortcut_path(path, boxes, max_steps=150):
+    if len(path) <= 2:
+        return path
+    
+    path = [np.array(q) for q in path]
+    
+    for _ in range(max_steps):
+        if len(path) <= 2:
+            break
+        i = np.random.randint(0, len(path) - 1)
+        j = np.random.randint(i + 1, len(path))
+        if j - i <= 1:
+            continue
+        
+        q1 = path[i]
+        q2 = path[j]
+        
+        if edge_free(q1, q2, boxes):
+            dist = np.linalg.norm(q2 - q1)
+            if dist <= 0.4:
+                path = path[:i+1] + path[j:]
+            else:
+                num_segments = int(np.ceil(dist / 0.39))
+                shortcut_states = []
+                for k in range(1, num_segments):
+                    t = k / num_segments
+                    shortcut_states.append(q1 + t * (q2 - q1))
+                path = path[:i+1] + shortcut_states + path[j:]
+    return path
+
+def main():
+    start_time = time.time()
+    
+    with open("instances.json", "r") as f:
+        data = json.load(f)
+        
+    raw_boxes = data["scene_boxes"]
+    boxes = boxes_from_raw(raw_boxes)
+    instances = data["instances"]
+    
+    results = {}
+    instance_keys = list(instances.keys())
+    num_instances = len(instance_keys)
+    
+    for idx, key in enumerate(instance_keys):
+        inst = instances[key]
+        q_start = np.array(inst["start"])
+        q_goal = np.array(inst["goal"])
+        
+        elapsed = time.time() - start_time
+        remaining_time = 73.0 - elapsed
+        remaining_instances = num_instances - idx
+        time_for_this = max(1.0, remaining_time / remaining_instances)
+        
+        # Try direct connection first
+        if edge_free(q_start, q_goal, boxes):
+            dist = np.linalg.norm(q_goal - q_start)
+            if dist <= 0.4:
+                path = [q_start, q_goal]
+            else:
+                num_segments = int(np.ceil(dist / 0.39))
+                path = [q_start]
+                for k in range(1, num_segments):
+                    t = k / num_segments
+                    path.append(q_start + t * (q_goal - q_start))
+                path.append(q_goal)
+            results[key] = [q.tolist() for q in path]
+            continue
+            
+        # Run RRT-Connect
+        path = rrt_connect(q_start, q_goal, boxes, max_time=time_for_this, step_size=0.25)
+        
+        if path is None:
+            # Retry with smaller step size
+            path = rrt_connect(q_start, q_goal, boxes, max_time=time_for_this * 0.3, step_size=0.15)
+            
+        if path is not None:
+            path = shortcut_path(path, boxes, max_steps=200)
+            results[key] = [q.tolist() for q in path]
+        else:
+            # Fallback
+            results[key] = [q_start.tolist(), q_goal.tolist()]
+            
+    out_path = os.environ.get("OUT", "output.json")
+    with open(out_path, "w") as f:
+        json.dump(results, f, indent=2)
+
+if __name__ == "__main__":
+    main()
+```

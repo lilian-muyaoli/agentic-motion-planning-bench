@@ -1,0 +1,199 @@
+```python
+import os
+import sys
+import json
+import time
+import numpy as np
+
+# Import world model components
+from world import collision_free, edge_free, boxes_from_raw, LOWER, UPPER, MAX_STEP, EDGE_RES
+
+class Node:
+    def __init__(self, q, parent=None):
+        self.q = q
+        self.parent = parent
+
+class Tree:
+    def __init__(self, root_q):
+        self.nodes = [Node(root_q)]
+        self.qs = [root_q]
+        
+    def add_node(self, q, parent):
+        node = Node(q, parent)
+        self.nodes.append(node)
+        self.qs.append(q)
+        return node
+        
+    def nearest(self, q):
+        qs_arr = np.array(self.qs)
+        dists = np.linalg.norm(qs_arr - q, axis=1)
+        idx = np.argmin(dists)
+        return self.nodes[idx]
+
+def get_path(node_a, node_b):
+    path_a = []
+    curr = node_a
+    while curr is not None:
+        path_a.append(curr.q)
+        curr = curr.parent
+    path_a.reverse()
+    
+    path_b = []
+    curr = node_b
+    while curr is not None:
+        path_b.append(curr.q)
+        curr = curr.parent
+        
+    return path_a + path_b
+
+def extend(tree, q_target, step_size, boxes):
+    node_near = tree.nearest(q_target)
+    d = q_target - node_near.q
+    dist = np.linalg.norm(d)
+    if dist < 1e-6:
+        return node_near, "reached"
+    
+    if dist <= step_size:
+        q_new = q_target
+        status = "reached"
+    else:
+        q_new = node_near.q + (d / dist) * step_size
+        status = "advanced"
+        
+    if collision_free(q_new, boxes) and edge_free(node_near.q, q_new, boxes):
+        node_new = tree.add_node(q_new, node_near)
+        return node_new, status
+    return None, "trapped"
+
+def rrt_connect(q_start, q_goal, boxes, max_time=5.0):
+    t0 = time.time()
+    
+    if edge_free(q_start, q_goal, boxes):
+        return [q_start, q_goal]
+        
+    tree_a = Tree(q_start)
+    tree_b = Tree(q_goal)
+    
+    step_size = 0.35
+    swapped = False
+    
+    while time.time() - t0 < max_time:
+        if np.random.rand() < 0.05:
+            q_rand = tree_b.qs[0]
+        else:
+            q_rand = np.random.uniform(LOWER, UPPER)
+            
+        node_new, status = extend(tree_a, q_rand, step_size, boxes)
+        if status != "trapped":
+            curr_target = node_new.q
+            while True:
+                node_new_b, status_b = extend(tree_b, curr_target, step_size, boxes)
+                if status_b == "reached":
+                    if swapped:
+                        return get_path(node_new_b, node_new)
+                    else:
+                        return get_path(node_new, node_new_b)
+                elif status_b == "trapped":
+                    break
+                    
+        tree_a, tree_b = tree_b, tree_a
+        swapped = not swapped
+        
+    return None
+
+def smooth_path_greedy(path, boxes, max_step=MAX_STEP):
+    if path is None or len(path) <= 2:
+        return path
+    
+    smoothed = [np.array(q) for q in path]
+    
+    i = 0
+    while i < len(smoothed) - 1:
+        best_j = i + 1
+        for j in range(len(smoothed) - 1, i + 1, -1):
+            if edge_free(smoothed[i], smoothed[j], boxes):
+                best_j = j
+                break
+        
+        if best_j > i + 1:
+            dist = np.linalg.norm(smoothed[best_j] - smoothed[i])
+            safe_step = max_step * 0.99
+            num_segments = int(np.ceil(dist / safe_step))
+            new_points = []
+            for k in range(1, num_segments):
+                alpha = k / num_segments
+                new_points.append(smoothed[i] + alpha * (smoothed[best_j] - smoothed[i]))
+            smoothed = smoothed[:i+1] + new_points + smoothed[best_j:]
+            i = i + num_segments
+        else:
+            i += 1
+            
+    return smoothed
+
+def smooth_path(path, boxes, max_step=MAX_STEP):
+    path = smooth_path_greedy(path, boxes, max_step)
+    for _ in range(50):
+        if len(path) <= 2:
+            break
+        i = np.random.randint(0, len(path) - 1)
+        j = np.random.randint(i + 1, len(path))
+        if j - i <= 1:
+            continue
+        if edge_free(path[i], path[j], boxes):
+            dist = np.linalg.norm(path[j] - path[i])
+            safe_step = max_step * 0.99
+            num_segments = int(np.ceil(dist / safe_step))
+            if num_segments < j - i:
+                new_points = []
+                for k in range(1, num_segments):
+                    alpha = k / num_segments
+                    new_points.append(path[i] + alpha * (path[j] - path[i]))
+                path = path[:i+1] + new_points + path[j:]
+    return path
+
+def cleanup_path(path, q_start, q_goal):
+    cleaned = [np.array(q_start)]
+    for q in path[1:-1]:
+        if np.linalg.norm(q - cleaned[-1]) > 1e-5:
+            cleaned.append(q)
+    if np.linalg.norm(q_goal - cleaned[-1]) > 1e-5:
+        cleaned.append(np.array(q_goal))
+    else:
+        cleaned[-1] = np.array(q_goal)
+    return cleaned
+
+def plan_instance(q_start, q_goal, boxes, time_limit, max_step=MAX_STEP):
+    t0 = time.time()
+    while time.time() - t0 < time_limit:
+        rem = time_limit - (time.time() - t0)
+        path = rrt_connect(q_start, q_goal, boxes, max_time=min(3.0, rem))
+        if path is not None:
+            path = smooth_path(path, boxes, max_step)
+            path = cleanup_path(path, q_start, q_goal)
+            return [q.tolist() for q in path]
+    return None
+
+if __name__ == "__main__":
+    with open("instances.json", "r") as f:
+        data = json.load(f)
+        
+    boxes = boxes_from_raw(data["scene_boxes"])
+    
+    results = {}
+    start_time = time.time()
+    
+    for inst_id, inst in data["instances"].items():
+        q_start = np.array(inst["start"])
+        q_goal = np.array(inst["goal"])
+        
+        elapsed = time.time() - start_time
+        remaining_instances = len(data["instances"]) - len(results)
+        time_limit = max(2.0, (70.0 - elapsed) / remaining_instances)
+        
+        path = plan_instance(q_start, q_goal, boxes, time_limit)
+        results[inst_id] = path
+        
+    out_path = os.environ.get("OUT", "output.json")
+    with open(out_path, "w") as f:
+        json.dump(results, f)
+```

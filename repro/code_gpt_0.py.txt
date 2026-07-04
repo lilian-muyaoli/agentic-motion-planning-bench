@@ -1,0 +1,468 @@
+```python
+#!/usr/bin/env python3
+import os
+import json
+import time
+import math
+import heapq
+import random
+import numpy as np
+
+import world
+
+try:
+    from scipy.spatial import cKDTree
+except Exception:
+    cKDTree = None
+
+
+# ----------------------------- setup -----------------------------
+
+SEED = 1234567
+random.seed(SEED)
+np.random.seed(SEED)
+
+LOWER = np.asarray(world.LOWER, dtype=float)
+UPPER = np.asarray(world.UPPER, dtype=float)
+RANGE = UPPER - LOWER
+RAD = float(world.LINK_RADIUS)
+RAD2 = RAD * RAD
+EDGE_RES = float(world.EDGE_RES)
+MAX_STEP = float(world.MAX_STEP)
+
+SCRIPT_START = time.time()
+TIME_LIMIT = 73.0
+
+
+# ----------------------- faster exact collision -----------------------
+
+class FastBoxes:
+    def __init__(self, boxes):
+        self.c = [np.asarray(b.c, dtype=float) for b in boxes]
+        self.h = [np.asarray(b.h, dtype=float) for b in boxes]
+
+
+def fast_collision_free(q, fb):
+    q = np.asarray(q, dtype=float)
+    if np.any(q < LOWER - 1e-9) or np.any(q > UPPER + 1e-9):
+        return False
+
+    P = world.link_points(q)
+    A = P[:-1]
+    B = P[1:]
+    D = B - A
+
+    # Exactly the same 12 samples used by Box.seg_dist(..., n=12)
+    for s in (
+        0.0,
+        1.0 / 11.0,
+        2.0 / 11.0,
+        3.0 / 11.0,
+        4.0 / 11.0,
+        5.0 / 11.0,
+        6.0 / 11.0,
+        7.0 / 11.0,
+        8.0 / 11.0,
+        9.0 / 11.0,
+        10.0 / 11.0,
+        1.0,
+    ):
+        pts = A + s * D
+        for c, h in zip(fb.c, fb.h):
+            v = np.maximum(np.abs(pts - c) - h, 0.0)
+            if np.any(np.einsum("ij,ij->i", v, v) < RAD2):
+                return False
+    return True
+
+
+def fast_edge_free(q1, q2, fb, res=EDGE_RES):
+    q1 = np.asarray(q1, dtype=float)
+    q2 = np.asarray(q2, dtype=float)
+    d = float(np.linalg.norm(q2 - q1))
+    n = max(2, int(math.ceil(d / res)))
+
+    if n <= 2:
+        return True
+
+    # Same linspace samples as world.edge_free, but check interior first and
+    # skip endpoints, which are already known free for all planner calls.
+    ts = np.linspace(0.0, 1.0, n)
+    order = sorted(range(1, n - 1), key=lambda i: abs(ts[i] - 0.5))
+    diff = q2 - q1
+    for i in order:
+        if not fast_collision_free(q1 + ts[i] * diff, fb):
+            return False
+    return True
+
+
+# ----------------------------- utilities -----------------------------
+
+def sample_uniform():
+    return LOWER + np.random.random(7) * RANGE
+
+
+def clamp(q):
+    return np.minimum(np.maximum(q, LOWER), UPPER)
+
+
+def densify(path, step=0.35):
+    out = [np.asarray(path[0], dtype=float).copy()]
+    for i in range(len(path) - 1):
+        a = np.asarray(path[i], dtype=float)
+        b = np.asarray(path[i + 1], dtype=float)
+        d = float(np.linalg.norm(b - a))
+        m = max(1, int(math.ceil(d / step)))
+        for k in range(1, m + 1):
+            if k == m:
+                out.append(b.copy())
+            else:
+                out.append(a + (float(k) / float(m)) * (b - a))
+    return out
+
+
+def shortcut_path(path, fb, attempts=160):
+    path = [np.asarray(p, dtype=float).copy() for p in path]
+    if len(path) <= 2:
+        return path
+    for _ in range(attempts):
+        if len(path) <= 2:
+            break
+        i = random.randint(0, len(path) - 3)
+        j = random.randint(i + 2, len(path) - 1)
+        if fast_edge_free(path[i], path[j], fb):
+            path = path[: i + 1] + path[j:]
+    return path
+
+
+def finalize_path(raw, start, goal, boxes, fb):
+    p = shortcut_path(raw, fb)
+    p = densify(p, 0.35)
+    p[0] = np.asarray(start, dtype=float).copy()
+    p[-1] = np.asarray(goal, dtype=float).copy()
+
+    ok, msg = world.path_ok(p, np.asarray(start), np.asarray(goal), boxes)
+    if ok:
+        return p
+
+    # Fall back to unsmoothed tree path if shortcutting exposed any numerical issue.
+    p = densify(raw, 0.35)
+    p[0] = np.asarray(start, dtype=float).copy()
+    p[-1] = np.asarray(goal, dtype=float).copy()
+    ok, msg = world.path_ok(p, np.asarray(start), np.asarray(goal), boxes)
+    if ok:
+        return p
+    return None
+
+
+# ----------------------------- RRT-Connect -----------------------------
+
+class Tree:
+    def __init__(self, root, max_nodes=60000):
+        self.data = np.empty((max_nodes, 7), dtype=float)
+        self.parent = np.empty((max_nodes,), dtype=np.int32)
+        self.data[0] = root
+        self.parent[0] = -1
+        self.n = 1
+
+    def nearest(self, q):
+        diff = self.data[: self.n] - q
+        return int(np.argmin(np.einsum("ij,ij->i", diff, diff)))
+
+    def add(self, q, par):
+        if self.n >= len(self.parent):
+            raise RuntimeError("tree capacity exceeded")
+        idx = self.n
+        self.data[idx] = q
+        self.parent[idx] = par
+        self.n += 1
+        return idx
+
+    def path(self, idx):
+        out = []
+        while idx >= 0:
+            out.append(self.data[idx].copy())
+            idx = int(self.parent[idx])
+        out.reverse()
+        return out
+
+
+def extend_one(tree, target, fb, step):
+    idx = tree.nearest(target)
+    qnear = tree.data[idx]
+    diff = target - qnear
+    dist = float(np.linalg.norm(diff))
+    if dist < 1e-12:
+        return idx, True
+
+    if dist <= step:
+        qnew = target.copy()
+        reached = True
+    else:
+        qnew = qnear + (step / dist) * diff
+        reached = False
+
+    if not fast_collision_free(qnew, fb):
+        return None, False
+    if not fast_edge_free(qnear, qnew, fb):
+        return None, False
+
+    return tree.add(qnew, idx), reached
+
+
+def connect_tree(tree, target, fb, step):
+    last = None
+    for _ in range(250):
+        idx, reached = extend_one(tree, target, fb, step)
+        if idx is None:
+            return last, False
+        last = idx
+        if reached:
+            return idx, True
+    return last, False
+
+
+def birrt(start, goal, boxes, fb, milestones, max_iter=9000, step=0.34):
+    start = np.asarray(start, dtype=float)
+    goal = np.asarray(goal, dtype=float)
+
+    Ta = Tree(start)
+    Tb = Tree(goal)
+    a_is_start = True
+
+    midpoint = 0.5 * (start + goal)
+
+    for it in range(max_iter):
+        if time.time() - SCRIPT_START > TIME_LIMIT:
+            break
+
+        r = random.random()
+        if r < 0.10:
+            qrand = goal.copy() if a_is_start else start.copy()
+        elif r < 0.22 and milestones:
+            qrand = np.asarray(random.choice(milestones), dtype=float).copy()
+        elif r < 0.32:
+            center = random.choice((start, goal, midpoint))
+            qrand = clamp(center + np.random.normal(scale=0.55, size=7))
+        elif r < 0.42:
+            # Bias toward broad, often useful shoulder rotations around the barriers.
+            qrand = sample_uniform()
+            qrand[0] = random.choice((-2.4, -1.7, 1.7, 2.4)) + random.gauss(0.0, 0.25)
+            qrand = clamp(qrand)
+        else:
+            qrand = sample_uniform()
+
+        idx_a, _ = extend_one(Ta, qrand, fb, step)
+        if idx_a is not None:
+            idx_b, reached = connect_tree(Tb, Ta.data[idx_a], fb, step)
+            if reached:
+                pa = Ta.path(idx_a)
+                pb = Tb.path(idx_b)
+                if a_is_start:
+                    return pa + pb[::-1][1:]
+                else:
+                    return pb + pa[::-1][1:]
+
+        Ta, Tb = Tb, Ta
+        a_is_start = not a_is_start
+
+    return None
+
+
+# ----------------------------- Lazy PRM fallback -----------------------------
+
+def lazy_prm(start, goal, boxes, fb, milestones, nsamp=1100, k=32):
+    if cKDTree is None:
+        return None
+
+    pts = [np.asarray(start, dtype=float), np.asarray(goal, dtype=float)]
+    for m in milestones:
+        if len(pts) >= nsamp // 3:
+            break
+        pts.append(np.asarray(m, dtype=float))
+
+    attempts = 0
+    while len(pts) < nsamp and attempts < nsamp * 30:
+        attempts += 1
+        q = sample_uniform()
+        if fast_collision_free(q, fb):
+            pts.append(q)
+
+    pts = np.asarray(pts, dtype=float)
+    tree = cKDTree(pts)
+    kk = min(k + 1, len(pts))
+    dists, inds = tree.query(pts, kk)
+
+    n = len(pts)
+    dist_arr = [float("inf")] * n
+    prev = [-1] * n
+    dist_arr[0] = 0.0
+    heap = [(0.0, 0)]
+
+    edge_cache = {}
+
+    while heap:
+        if time.time() - SCRIPT_START > TIME_LIMIT:
+            break
+        du, u = heapq.heappop(heap)
+        if du != dist_arr[u]:
+            continue
+        if u == 1:
+            path = []
+            cur = 1
+            while cur >= 0:
+                path.append(pts[cur].copy())
+                cur = prev[cur]
+            path.reverse()
+            return path
+
+        for jj in range(1, kk):
+            v = int(inds[u][jj])
+            if v == u:
+                continue
+            w = float(dists[u][jj])
+            if w > 1.9:
+                continue
+            nd = du + w
+            if nd >= dist_arr[v]:
+                continue
+
+            key = (u, v) if u < v else (v, u)
+            ok = edge_cache.get(key)
+            if ok is None:
+                ok = fast_edge_free(pts[u], pts[v], fb)
+                edge_cache[key] = ok
+            if ok:
+                dist_arr[v] = nd
+                prev[v] = u
+                heapq.heappush(heap, (nd, v))
+
+    return None
+
+
+# ----------------------------- deterministic milestones -----------------------------
+
+def build_initial_milestones(fb):
+    ms = []
+
+    candidates = []
+    q1s = [-2.6, -2.1, -1.57, -0.9, 0.0, 0.9, 1.57, 2.1, 2.6]
+    q2s = [-1.25, -0.65, 0.0, 0.65, 1.25]
+    q4s = [-2.75, -2.25, -1.65, -1.05, -0.45]
+    q6s = [0.75, 1.5, 2.4, 3.25]
+    for q1 in q1s:
+        for q2 in q2s:
+            for q4 in q4s:
+                for q6 in q6s:
+                    candidates.append(np.array([q1, q2, 0.0, q4, 0.0, q6, 0.0], dtype=float))
+                    candidates.append(np.array([q1, q2, 1.3, q4, -1.0, q6, 1.2], dtype=float))
+                    candidates.append(np.array([q1, q2, -1.3, q4, 1.0, q6, -1.2], dtype=float))
+
+    random.shuffle(candidates)
+    for q in candidates[:900]:
+        q = clamp(q)
+        if fast_collision_free(q, fb):
+            ms.append(q)
+
+    attempts = 0
+    while len(ms) < 350 and attempts < 12000:
+        attempts += 1
+        q = sample_uniform()
+        if fast_collision_free(q, fb):
+            ms.append(q)
+
+    return ms
+
+
+# ----------------------------- main planning -----------------------------
+
+def plan_instance(pid, start, goal, boxes, fb, milestones):
+    start = np.asarray(start, dtype=float)
+    goal = np.asarray(goal, dtype=float)
+
+    if fast_edge_free(start, goal, fb):
+        p = densify([start, goal], 0.35)
+        ok, _ = world.path_ok(p, start, goal, boxes)
+        if ok:
+            return p
+
+    # Cheap checks through known milestones.
+    shuffled = milestones[:]
+    random.shuffle(shuffled)
+    for m in shuffled[:80]:
+        if fast_edge_free(start, m, fb) and fast_edge_free(m, goal, fb):
+            p = finalize_path([start, m, goal], start, goal, boxes, fb)
+            if p is not None:
+                return p
+
+    schedules = [
+        (6500, 0.36),
+        (9000, 0.34),
+        (12000, 0.31),
+        (15000, 0.38),
+    ]
+
+    for max_iter, step in schedules:
+        raw = birrt(start, goal, boxes, fb, milestones, max_iter=max_iter, step=step)
+        if raw is not None:
+            p = finalize_path(raw, start, goal, boxes, fb)
+            if p is not None:
+                return p
+
+        if time.time() - SCRIPT_START > TIME_LIMIT:
+            break
+
+    raw = lazy_prm(start, goal, boxes, fb, milestones, nsamp=1300, k=36)
+    if raw is not None:
+        p = finalize_path(raw, start, goal, boxes, fb)
+        if p is not None:
+            return p
+
+    # Last-resort larger RRT if time remains.
+    raw = birrt(start, goal, boxes, fb, milestones, max_iter=22000, step=0.35)
+    if raw is not None:
+        p = finalize_path(raw, start, goal, boxes, fb)
+        if p is not None:
+            return p
+
+    raise RuntimeError("failed to plan " + pid)
+
+
+def main():
+    with open("instances.json", "r") as f:
+        data = json.load(f)
+
+    boxes = world.boxes_from_raw(data["scene_boxes"])
+    fb = FastBoxes(boxes)
+
+    milestones = build_initial_milestones(fb)
+
+    answers = {}
+    instances = data["instances"]
+
+    for pid in sorted(instances.keys()):
+        start = np.asarray(instances[pid]["start"], dtype=float)
+        goal = np.asarray(instances[pid]["goal"], dtype=float)
+
+        path = plan_instance(pid, start, goal, boxes, fb, milestones)
+
+        ok, msg = world.path_ok(path, start, goal, boxes)
+        if not ok:
+            raise RuntimeError("%s invalid: %s" % (pid, msg))
+
+        answers[pid] = [np.asarray(q, dtype=float).tolist() for q in path]
+
+        # Reuse successful paths as experience for subsequent queries.
+        stride = max(1, len(path) // 25)
+        for q in path[::stride]:
+            milestones.append(np.asarray(q, dtype=float).copy())
+        if len(milestones) > 3000:
+            milestones = milestones[-3000:]
+
+    out_path = os.environ["OUT"]
+    with open(out_path, "w") as f:
+        json.dump(answers, f)
+
+
+if __name__ == "__main__":
+    main()
+```
